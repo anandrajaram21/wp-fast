@@ -98,18 +98,28 @@ func TestSudoersContent(t *testing.T) {
 	}
 }
 
-func TestInstallCommands(t *testing.T) {
-	cmds := InstallCommands("/path/to/wpf", "/tmp/sudoers")
-	visudo, install := -1, -1
-	for i, c := range cmds {
-		if c[0] == "visudo" {
-			visudo = i
-		}
-		if c[len(c)-1] == SudoersPath {
-			install = i
+func TestInstallSteps(t *testing.T) {
+	steps, err := InstallSteps("/path/to/wpf", "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawTee, sawVisudo bool
+	for i, st := range steps {
+		switch st.Args[0] {
+		case "tee":
+			sawTee = true
+			if !strings.Contains(st.Stdin, "alice ALL=(root) NOPASSWD: "+InstallPath+" hosts-sync") {
+				t.Fatalf("sudoers content wrong: %q", st.Stdin)
+			}
+		case "visudo":
+			sawVisudo = true
+		case "mv":
+			if !sawTee || !sawVisudo || i != len(steps)-1 {
+				t.Fatal("sudoers must be written by root and validated before it is moved into place")
+			}
 		}
 	}
-	if visudo < 0 || install < 0 || visudo > install {
-		t.Fatalf("sudoers must be validated before install: %v", cmds)
+	if _, err := InstallSteps("/x", "bad user\nALL"); err == nil {
+		t.Fatal("unusual user names must be rejected")
 	}
 }

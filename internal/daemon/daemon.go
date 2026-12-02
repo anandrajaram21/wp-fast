@@ -41,6 +41,10 @@ type Daemon struct {
 	ca      *certs.Authority
 	logger  *log.Logger
 	started time.Time
+	// exe and exeMod identify the binary this daemon was started from (captured at startup,
+	// so a rebuilt binary on disk is detected as a different version).
+	exe    string
+	exeMod int64
 
 	mu      sync.Mutex      // guards desired, errors and route updates
 	desired map[string]bool // site ids that should be running
@@ -91,6 +95,7 @@ func Run(ctx context.Context, p paths.Paths) (err error) {
 		shutdown:  make(chan bool, 1),
 	}
 	d.rt.Offline = true
+	d.exe, d.exeMod = exeIdentity()
 	d.cleanupStale()
 
 	ca, _, err := certs.LoadOrCreate(p.CADir())
@@ -145,11 +150,13 @@ func Run(ctx context.Context, p paths.Paths) (err error) {
 	}
 
 	logger.Printf("shutting down")
-	stopCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-	defer cancel()
-	_ = api.Shutdown(stopCtx)
-	_ = d.router.Shutdown(stopCtx)
-	d.sup.StopPrefix(stopCtx, "")
+	// Give in-flight HTTP requests a short grace period, then stop processes with their own
+	// budget so slow requests can never force a SIGKILL of a database server.
+	httpCtx, cancelHTTP := context.WithTimeout(context.Background(), 5*time.Second)
+	_ = api.Shutdown(httpCtx)
+	_ = d.router.Shutdown(httpCtx)
+	cancelHTTP()
+	d.sup.StopPrefix(context.Background(), "")
 	if !d.keepState {
 		d.mu.Lock()
 		d.desired = map[string]bool{}
@@ -178,8 +185,7 @@ func (d *Daemon) cleanupStale() {
 		}
 		dir := filepath.Join(d.paths.Run(), e.Name())
 		supervisor.KillStale(filepath.Join(dir, "php-fpm.pid"), "php-fpm")
-		supervisor.KillStale(filepath.Join(dir, "mysqld.pid"), "mysqld")
-		supervisor.KillStale(filepath.Join(dir, "mysqld.pid"), "mariadbd")
+		supervisor.KillStale(filepath.Join(dir, "mysqld.pid"), "mysqld", "mariadbd")
 	}
 }
 
@@ -407,7 +413,7 @@ func (d *Daemon) status() Status {
 		HTTPSPort: d.cfg.HTTPSPort,
 		Sites:     []SiteStatus{},
 	}
-	st.Exe, st.ExeModTime = exeIdentity()
+	st.Exe, st.ExeModTime = d.exe, d.exeMod
 	mp, _ := d.sup.Status(services.MailpitName)
 	st.Mailpit = string(mp)
 	entries, _ := d.reg.List()

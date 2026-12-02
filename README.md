@@ -65,6 +65,8 @@ Setup also installs a tiny root-owned helper that may **only** edit wpf's block 
 
 Sites live at `https://<name>.local`. Change the TLD with `wpf config set tld test`. Captured mail is at `https://mailpit.local`.
 
+Domains are limited to reserved local TLDs: `.local`, `.test`, `.localhost`, `.internal` and `.example`. The CA is name-constrained to the same list, and the privileged helper refuses anything else. So even a leaked CA key or a misbehaving process can't impersonate or redirect real internet domains.
+
 ## Sites anywhere
 
 A site is just a directory:
@@ -114,7 +116,7 @@ wpf blueprint save shop starter && wpf create next --blueprint starter
 wpf daemon autostart                         # start at login; running sites come back after reboot
 ```
 
-Database credentials are `root` / `root`, database `local`, on `127.0.0.1:<port>` (see `wpf db info`) or the unix socket. Every outgoing email is captured by Mailpit and tagged with the site that sent it.
+Database credentials are `root` / `root`, database `local`, on `127.0.0.1:<port>` (see `wpf db info`) or the unix socket. They're deliberately simple for local development. The servers listen on loopback only, but on a machine shared with other users, those users could reach the TCP port too. Every outgoing email is captured by Mailpit and tagged with the site that sent it.
 
 ## For AI agents
 
@@ -164,7 +166,7 @@ Tools: `site_list`, `site_info`, `site_create`, `site_start`, `site_stop`, `site
 
 | Key | Default | |
 | --- | --- | --- |
-| `tld` | `local` | domain suffix for new sites |
+| `tld` | `local` | domain suffix for new sites (`local`, `test`, `localhost`, `internal` or `example`) |
 | `http_port`, `https_port` | `80`, `443` | router ports (non-default ports appear in URLs) |
 | `allow_lan` | `false` | serve other devices on your network (otherwise loopback only) |
 | `default_php` | `8.4` | |
@@ -181,6 +183,7 @@ Set `WPF_HOME` to keep all state somewhere other than `~/.wpf`.
 - **Port 80/443 in use?** Another local web server is running. Stop it, or run `wpf config set https_port 8443` and `wpf config set http_port 8080`.
 - **A site won't start?** The error includes the tail of the failing log. Also check `wpf logs --service mysql` and `--service fpm`.
 - **Firefox shows a certificate warning?** Set `security.enterprise_roots.enabled` to `true` in `about:config` so Firefox uses the system trust store, or import `~/.wpf/ca/rootCA.pem` under Settings → Certificates.
+- **Linux and ports 80/443:** `wpf setup` sets `net.ipv4.ip_unprivileged_port_start=80` so the daemon can bind them without root. This applies to every user on the machine. If you'd rather not, use high ports (`wpf config set http_port 8080`).
 - **Managed MariaDB** builds exist for linux/amd64 only. On macOS, install MariaDB (nix, brew) and use `--db mariadb:system`. `--php system` works the same way, for example to use Xdebug.
 
 ## Uninstall

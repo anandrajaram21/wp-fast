@@ -34,8 +34,11 @@ func TestCreateAndReload(t *testing.T) {
 	if !a.Cert().IsCA || a.Cert().MaxPathLen != 0 || !a.Cert().MaxPathLenZero {
 		t.Fatal("CA constraints not set")
 	}
-	if len(a.Cert().PermittedDNSDomains) != 0 {
-		t.Fatal("CA must not have name constraints")
+	if got := a.Cert().PermittedDNSDomains; !a.Cert().PermittedDNSDomainsCritical || len(got) == 0 || got[0] != "local" {
+		t.Fatalf("CA must be name-constrained to local TLDs, got %v", got)
+	}
+	if _, err := a.Issue("www.google.com"); err == nil {
+		t.Fatal("issuing for a public domain must be refused")
 	}
 	if !strings.HasPrefix(a.Cert().Subject.CommonName, "wpf local development CA (") {
 		t.Fatalf("CN = %q", a.Cert().Subject.CommonName)

@@ -22,12 +22,17 @@ import (
 	"github.com/anandrajaram21/wp-fast/internal/hosts"
 )
 
-// Install locations.
+// InstallPath is where the helper is installed (root-owned directory).
+var InstallPath = hosts.DefaultHelperPath
+
 const (
-	InstallPath  = "/usr/local/libexec/wpf-helper"
-	SudoersPath  = "/etc/sudoers.d/wpf"
-	maxInput     = 64 << 10
-	cmdHostsSync = "hosts-sync"
+	// SudoersPath is the sudoers drop-in that allows `wpf-helper hosts-sync`.
+	SudoersPath = "/etc/sudoers.d/wpf"
+	// sudoersStaging is validated before being moved into place. sudo ignores files in
+	// sudoers.d whose names contain a dot, so a half-written staging file is never active.
+	sudoersStaging = "/etc/sudoers.d/.wpf-staging"
+	maxInput       = 64 << 10
+	cmdHostsSync   = "hosts-sync"
 )
 
 // testOverride is set only by tests to redirect the hosts file and skip DNS flushing.
@@ -150,30 +155,6 @@ func SudoersContent(user string) (string, error) {
 		user, user, InstallPath, cmdHostsSync), nil
 }
 
-// PrepareSudoers writes the sudoers drop-in for user to a user-owned temp file, to be
-// validated and installed by InstallCommands. Call cleanup when done.
-func PrepareSudoers(user string) (path string, cleanup func(), err error) {
-	content, err := SudoersContent(user)
-	if err != nil {
-		return "", nil, err
-	}
-	f, err := os.CreateTemp("", "wpf-sudoers-*")
-	if err != nil {
-		return "", nil, err
-	}
-	cleanup = func() { _ = os.Remove(f.Name()) }
-	if _, err := f.WriteString(content); err != nil {
-		_ = f.Close()
-		cleanup()
-		return "", nil, err
-	}
-	if err := f.Close(); err != nil {
-		cleanup()
-		return "", nil, err
-	}
-	return f.Name(), cleanup, nil
-}
-
 func rootGroup() string {
 	if runtime.GOOS == "darwin" {
 		return "wheel"
@@ -181,18 +162,31 @@ func rootGroup() string {
 	return "root"
 }
 
-// InstallCommands returns the root commands that install the helper binary (a copy of self)
-// and the sudoers drop-in prepared by PrepareSudoers at sudoersTmp. The drop-in is checked
-// with visudo before it is installed.
-func InstallCommands(self, sudoersTmp string) [][]string {
-	g := rootGroup()
-	return [][]string{
-		{"install", "-d", "-m", "0755", filepath.Dir(InstallPath)},
-		{"install", "-m", "0755", "-o", "root", "-g", g, self, InstallPath},
-		{"visudo", "-cf", sudoersTmp},
-		{"install", "-d", "-m", "0755", filepath.Dir(SudoersPath)},
-		{"install", "-m", "0440", "-o", "root", "-g", g, sudoersTmp, SudoersPath},
+// Step is one root command, optionally fed stdin.
+type Step struct {
+	Args  []string
+	Stdin string
+}
+
+// InstallSteps returns the root commands that install the helper binary (a copy of self) and
+// the sudoers drop-in for user. The sudoers content is written by root from memory (never via
+// a user-writable file), validated with visudo, and only then moved into place.
+func InstallSteps(self, user string) ([]Step, error) {
+	content, err := SudoersContent(user)
+	if err != nil {
+		return nil, err
 	}
+	g := rootGroup()
+	return []Step{
+		{Args: []string{"install", "-d", "-m", "0755", "-o", "root", "-g", g, filepath.Dir(InstallPath)}},
+		{Args: []string{"install", "-m", "0755", "-o", "root", "-g", g, self, InstallPath}},
+		{Args: []string{"install", "-d", "-m", "0755", filepath.Dir(SudoersPath)}},
+		{Args: []string{"tee", sudoersStaging}, Stdin: content},
+		{Args: []string{"chown", "root:" + g, sudoersStaging}},
+		{Args: []string{"chmod", "0440", sudoersStaging}},
+		{Args: []string{"visudo", "-cf", sudoersStaging}},
+		{Args: []string{"mv", "-f", sudoersStaging, SudoersPath}},
+	}, nil
 }
 
 // UninstallCommands returns the root commands that remove the helper and sudoers drop-in.
@@ -200,16 +194,44 @@ func UninstallCommands() [][]string {
 	return [][]string{{"rm", "-f", SudoersPath, InstallPath}}
 }
 
-// Installed reports whether the helper is installed root-owned and the sudoers drop-in exists.
+// Installed reports whether the helper is installed root-owned, in a directory chain that only
+// root can modify, and the sudoers drop-in exists.
 func Installed() bool {
-	info, err := os.Stat(InstallPath)
-	if err != nil || info.Mode().Perm()&0o022 != 0 {
+	if !rootOnly(InstallPath) {
+		return false
+	}
+	for dir := filepath.Dir(InstallPath); ; dir = filepath.Dir(dir) {
+		if !rootOnly(dir) {
+			return false
+		}
+		if dir == "/" {
+			break
+		}
+	}
+	_, err := os.Stat(SudoersPath)
+	return err == nil
+}
+
+// rootOnly reports whether path is owned by root and not writable by group or others.
+func rootOnly(path string) bool {
+	info, err := os.Lstat(path)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0o022 != 0 {
 		return false
 	}
 	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || st.Uid != 0 {
-		return false
+	return ok && st.Uid == 0
+}
+
+// SecureParents reports an error if any directory above InstallPath could be modified by a
+// non-root user, which would let them replace the helper and gain passwordless root.
+func SecureParents() error {
+	for dir := filepath.Dir(filepath.Dir(InstallPath)); ; dir = filepath.Dir(dir) {
+		if !rootOnly(dir) {
+			return errs.New(errs.Unsupported, "%s is writable by non-root users; refusing to install a privileged helper below it", dir).
+				WithHint("fix its ownership (sudo chown root %s && sudo chmod go-w %s) and re-run `wpf setup`", dir, dir)
+		}
+		if dir == "/" {
+			return nil
+		}
 	}
-	_, err = os.Stat(SudoersPath)
-	return err == nil
 }

@@ -62,9 +62,10 @@ func resolve(docRoot, urlPath, multisite string) resolution {
 
 	// PATH_INFO form: /foo.php/bar. Compare case-insensitively: on case-insensitive
 	// filesystems /FOO.PHP/bar still names a PHP script and must never be served raw.
-	if i := strings.Index(strings.ToLower(p), ".php/"); i >= 0 {
+	// asciiLower keeps byte offsets identical to p (strings.ToLower may not).
+	if i := strings.Index(asciiLower(p), ".php/"); i >= 0 {
 		script := p[:i+4]
-		if file, ok := regularFile(docRoot, script); ok {
+		if file, ok := regularFile(docRoot, script); ok && isPHP(script) {
 			return resolution{Kind: kindPHP, File: file, ScriptName: script, PathInfo: p[i+4:]}
 		}
 	}
@@ -115,13 +116,28 @@ func hasDotDot(p string) bool {
 }
 
 // forbidden blocks hidden files (.git, .env, .htaccess, .user.ini, ...) except
-// /.well-known/, and direct access to wp-config.php.
+// /.well-known/, and wp-config.php plus its backups (wp-config.php.bak, wp-config.old, ...)
+// anywhere in the path, including the PATH_INFO form /wp-config.php/x.
 func forbidden(cleanPath string) bool {
 	segs := strings.Split(strings.TrimPrefix(cleanPath, "/"), "/")
 	for i, seg := range segs {
 		if strings.HasPrefix(seg, ".") && (i != 0 || seg != ".well-known") {
 			return true
 		}
+		if strings.HasPrefix(asciiLower(seg), "wp-config.") {
+			return true
+		}
 	}
-	return strings.EqualFold(segs[len(segs)-1], "wp-config.php")
+	return false
+}
+
+// asciiLower lowercases ASCII letters only, preserving byte length and offsets.
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + 32
+		}
+	}
+	return string(b)
 }

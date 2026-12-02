@@ -36,8 +36,11 @@ func ForSocket(socket string) Conn {
 	return Conn{Socket: socket, User: User, Password: Password, Database: Name}
 }
 
-// Open opens a connection pool.
-func Open(c Conn) (*sql.DB, error) {
+// Open opens a connection pool that accepts multiple statements per query (used for
+// explicit writes and setup). Read-only access goes through openSingle.
+func Open(c Conn) (*sql.DB, error) { return open(c, true) }
+
+func open(c Conn, multi bool) (*sql.DB, error) {
 	cfg := mysql.NewConfig()
 	cfg.User = c.User
 	cfg.Passwd = c.Password
@@ -45,7 +48,7 @@ func Open(c Conn) (*sql.DB, error) {
 	cfg.Addr = c.Socket
 	cfg.DBName = c.Database
 	cfg.Timeout = 5 * time.Second
-	cfg.MultiStatements = true
+	cfg.MultiStatements = multi
 	cfg.InterpolateParams = true
 	connector, err := mysql.NewConnector(cfg)
 	if err != nil {
@@ -95,6 +98,9 @@ type Result struct {
 // Query runs one SQL statement. With readOnly, it executes inside a READ ONLY transaction that
 // is always rolled back, so writes are rejected by the server. At most limit rows are returned.
 func Query(ctx context.Context, c Conn, query string, readOnly bool, limit int) (*Result, error) {
+	if readOnly {
+		return queryReadOnly(ctx, c, query, limit)
+	}
 	d, err := Open(c)
 	if err != nil {
 		return nil, err
@@ -105,19 +111,6 @@ func Query(ctx context.Context, c Conn, query string, readOnly bool, limit int) 
 		return nil, errs.Wrap(err, errs.NotRunning, "connect to database").WithHint("is the site running? try `wpf start`")
 	}
 	defer conn.Close()
-
-	if readOnly {
-		tx, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-		if err != nil {
-			return nil, err
-		}
-		defer tx.Rollback() //nolint:errcheck // read-only transaction is always discarded
-		rows, err := tx.QueryContext(ctx, query)
-		if err != nil {
-			return nil, errs.Wrap(err, errs.InvalidInput, "query failed")
-		}
-		return collect(rows, limit)
-	}
 
 	if returnsRows(query) {
 		rows, err := conn.QueryContext(ctx, query)
@@ -134,6 +127,38 @@ func Query(ctx context.Context, c Conn, query string, readOnly bool, limit int) 
 	out.RowsAffected, _ = res.RowsAffected()
 	out.LastInsertID, _ = res.LastInsertId()
 	return out, nil
+}
+
+// queryReadOnly runs a single read statement with three independent guards: the statement
+// must be a read (SELECT/SHOW/...), multi-statement queries are disabled at the protocol
+// level, and the session is READ ONLY so even an implicit commit cannot enable writes.
+func queryReadOnly(ctx context.Context, c Conn, query string, limit int) (*Result, error) {
+	if !returnsRows(query) {
+		return nil, errs.New(errs.InvalidInput, "only read statements (SELECT, SHOW, DESCRIBE, EXPLAIN, WITH) are allowed in read-only mode").WithHint("use --write (CLI) or db_execute (MCP) to modify data")
+	}
+	d, err := open(c, false)
+	if err != nil {
+		return nil, err
+	}
+	defer d.Close()
+	conn, err := d.Conn(ctx)
+	if err != nil {
+		return nil, errs.Wrap(err, errs.NotRunning, "connect to database").WithHint("is the site running? try `wpf start`")
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, "SET SESSION TRANSACTION READ ONLY"); err != nil {
+		return nil, err
+	}
+	tx, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback() //nolint:errcheck // read-only transaction is always discarded
+	rows, err := tx.QueryContext(ctx, query)
+	if err != nil {
+		return nil, errs.Wrap(err, errs.InvalidInput, "query failed")
+	}
+	return collect(rows, limit)
 }
 
 func returnsRows(q string) bool {

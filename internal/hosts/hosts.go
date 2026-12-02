@@ -4,6 +4,8 @@
 package hosts
 
 import (
+	"runtime"
+
 	"bytes"
 	"context"
 	"fmt"
@@ -11,6 +13,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/anandrajaram21/wp-fast/internal/tld"
 
 	"golang.org/x/sys/unix"
 
@@ -25,15 +29,24 @@ const (
 	End   = "# <<< wpf managed hosts <<<"
 )
 
-// Default locations.
-const (
-	DefaultFile       = "/etc/hosts"
-	DefaultHelperPath = "/usr/local/libexec/wpf-helper"
-)
+// DefaultFile is the system hosts file.
+const DefaultFile = "/etc/hosts"
+
+// DefaultHelperPath is where `wpf setup` installs the root-owned helper. On macOS it lives in
+// the root-owned /Library/PrivilegedHelperTools; /usr/local is often user-writable there.
+var DefaultHelperPath = func() string {
+	if runtime.GOOS == "darwin" {
+		return "/Library/PrivilegedHelperTools/wpf-helper"
+	}
+	return "/usr/local/libexec/wpf-helper"
+}()
 
 // ValidHostname reports whether h is a strictly valid lowercase hostname with at least one dot.
+//
+// Only hostnames under a reserved local TLD (see package tld) are valid, so the privileged
+// helper can never be used to redirect real internet domains.
 func ValidHostname(h string) bool {
-	if len(h) == 0 || len(h) > 253 || !strings.Contains(h, ".") {
+	if len(h) == 0 || len(h) > 253 || !strings.Contains(h, ".") || !tld.IsLocal(h) {
 		return false
 	}
 	for _, label := range strings.Split(h, ".") {

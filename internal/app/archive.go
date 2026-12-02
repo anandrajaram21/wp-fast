@@ -43,64 +43,53 @@ func (a *App) exportTo(ctx context.Context, s *site.Site, out string) (*ExportRe
 	if err != nil {
 		return nil, err
 	}
-	sqlPath := filepath.Join(s.Path, filepath.FromSlash(archiveSQL))
+	// All scratch files live outside the site so the walk below can never include them, and
+	// the site's own app/sql files are never touched.
+	work, err := os.MkdirTemp(a.Paths.Run(), "export-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(work)
+	sqlPath := filepath.Join(work, "local.sql")
 	a.Logf("dumping database")
 	if _, err := a.dump(ctx, s, p, sqlPath, nil); err != nil {
 		return nil, err
 	}
-	defer os.Remove(sqlPath)
 
 	a.Logf("writing %s", out)
 	if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {
 		return nil, err
 	}
-	tmp := out + ".tmp"
+	tmp := filepath.Join(work, "site.zip")
 	f, err := os.Create(tmp)
 	if err != nil {
 		return nil, err
 	}
-	defer os.Remove(tmp)
 	zw := zip.NewWriter(f)
-	err = filepath.WalkDir(s.Path, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, _ := filepath.Rel(s.Path, path)
-		if rel == "." {
-			return nil
-		}
-		top := strings.SplitN(filepath.ToSlash(rel), "/", 2)[0]
-		if top == ".wpf" || top == "logs" || top == ".git" || (top == "app" && strings.HasPrefix(filepath.ToSlash(rel), "app/sql/") && filepath.ToSlash(rel) != archiveSQL) {
-			if d.IsDir() {
-				return filepath.SkipDir
+	err = addZipFile(zw, sqlPath, archiveSQL)
+	if err == nil {
+		err = filepath.WalkDir(s.Path, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
 			}
-			return nil
-		}
-		if d.IsDir() || !d.Type().IsRegular() {
-			return nil
-		}
-		info, err := d.Info()
-		if err != nil {
-			return err
-		}
-		h, err := zip.FileInfoHeader(info)
-		if err != nil {
-			return err
-		}
-		h.Name = filepath.ToSlash(rel)
-		h.Method = zip.Deflate
-		w, err := zw.CreateHeader(h)
-		if err != nil {
-			return err
-		}
-		src, err := os.Open(path)
-		if err != nil {
-			return err
-		}
-		_, err = io.Copy(w, src)
-		src.Close()
-		return err
-	})
+			rel, _ := filepath.Rel(s.Path, path)
+			if rel == "." {
+				return nil
+			}
+			slash := filepath.ToSlash(rel)
+			top := strings.SplitN(slash, "/", 2)[0]
+			if top == ".wpf" || top == "logs" || top == ".git" || slash == "app/sql" || path == out {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if d.IsDir() || !d.Type().IsRegular() {
+				return nil
+			}
+			return addZipFile(zw, path, slash)
+		})
+	}
 	if cerr := zw.Close(); err == nil {
 		err = cerr
 	}
@@ -111,10 +100,43 @@ func (a *App) exportTo(ctx context.Context, s *site.Site, out string) (*ExportRe
 		return nil, err
 	}
 	if err := os.Rename(tmp, out); err != nil {
+		// Different filesystem: copy instead.
+		if err := fsutil.CopyFile(tmp, out+".tmp", 0o644); err != nil {
+			return nil, err
+		}
+		if err := os.Rename(out+".tmp", out); err != nil {
+			return nil, err
+		}
+	}
+	fi, err := os.Stat(out)
+	if err != nil {
 		return nil, err
 	}
-	fi, _ := os.Stat(out)
 	return &ExportResult{File: out, Bytes: fi.Size()}, nil
+}
+
+func addZipFile(zw *zip.Writer, path, name string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	h, err := zip.FileInfoHeader(info)
+	if err != nil {
+		return err
+	}
+	h.Name = name
+	h.Method = zip.Deflate
+	w, err := zw.CreateHeader(h)
+	if err != nil {
+		return err
+	}
+	src, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	_, err = io.Copy(w, src)
+	return err
 }
 
 // ImportOptions configures ImportSite.

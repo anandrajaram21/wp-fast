@@ -82,6 +82,9 @@ func extractTar(r io.Reader, dest string, strip int) error {
 		if p == "" {
 			continue
 		}
+		if err := noSymlinkParents(dest, p); err != nil {
+			return err
+		}
 		switch h.Typeflag {
 		case tar.TypeDir:
 			if err := os.MkdirAll(p, 0o755); err != nil {
@@ -108,6 +111,30 @@ func extractTar(r io.Reader, dest string, strip int) error {
 			}
 		}
 	}
+}
+
+// noSymlinkParents rejects writing p if any directory between dest and p is a symlink, so a
+// chain of individually "safe" symlinks can never redirect later entries outside dest.
+func noSymlinkParents(dest, p string) error {
+	rel, err := filepath.Rel(dest, filepath.Dir(p))
+	if err != nil || rel == "." {
+		return err
+	}
+	cur := dest
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		cur = filepath.Join(cur, part)
+		fi, err := os.Lstat(cur)
+		if os.IsNotExist(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("archive entry %q would be written through a symlink", p)
+		}
+	}
+	return nil
 }
 
 func extractZip(archive, dest string, strip int) error {

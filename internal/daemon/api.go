@@ -21,12 +21,14 @@ func (d *Daemon) api() http.Handler {
 		reply(w, st, err)
 	})
 	mux.HandleFunc("POST /v1/sites/{id}/stop", func(w http.ResponseWriter, r *http.Request) {
-		st, err := d.stopSite(r.Context(), r.PathValue("id"))
+		// Not the request context: a client that disconnects (Ctrl-C) must not turn a graceful
+		// database shutdown into a SIGKILL.
+		st, err := d.stopSite(context.Background(), r.PathValue("id"))
 		reply(w, st, err)
 	})
 	mux.HandleFunc("POST /v1/sites/{id}/restart", func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
-		if _, err := d.stopSite(r.Context(), id); err != nil {
+		if _, err := d.stopSite(context.Background(), id); err != nil {
 			reply(w, nil, err)
 			return
 		}

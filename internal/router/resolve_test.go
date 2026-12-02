@@ -87,3 +87,28 @@ func TestResolveNoFrontController(t *testing.T) {
 		t.Fatalf("kind = %d, want not found", got.Kind)
 	}
 }
+
+func TestForbiddenPaths(t *testing.T) {
+	for p, want := range map[string]bool{
+		"/wp-config.php":            true,
+		"/wp-config.php/x":          true,
+		"/WP-CONFIG.PHP":            true,
+		"/wp-config.php.bak":        true,
+		"/wp-config.old":            true,
+		"/sub/wp-config.php~":       true,
+		"/.env":                     true,
+		"/.well-known/acme":         false,
+		"/wp-config-sample.php":     false,
+		"/wp-content/uploads/a.jpg": false,
+	} {
+		if got := forbidden(p); got != want {
+			t.Errorf("forbidden(%q) = %v, want %v", p, got, want)
+		}
+	}
+}
+
+func TestResolveUnicodePathDoesNotPanic(t *testing.T) {
+	root := t.TempDir()
+	// Characters whose lowercase form has a different byte length used to cause a slice panic.
+	_ = resolve(root, "/ȺȺȺȺ.php/x", "")
+}

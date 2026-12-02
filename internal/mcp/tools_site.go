@@ -122,7 +122,7 @@ func registerSiteTools(s *mcp.Server, a *app.App) {
 		func(ctx context.Context, in CloneInput) (*app.CreateResult, error) {
 			return a.CloneSite(ctx, in.Site, app.CreateOptions{Name: in.NewName, Dir: in.Dir})
 		})
-	tool(s, "site_export", "Export site", "Export a site (files + fresh database dump + wpf.json) to a portable .zip.", readOnly,
+	tool(s, "site_export", "Export site", "Export a site (files + fresh database dump + wpf.json) to a portable .zip.", mutating,
 		func(ctx context.Context, in ExportInput) (*app.ExportResult, error) {
 			return a.ExportSite(ctx, in.Site, in.File)
 		})

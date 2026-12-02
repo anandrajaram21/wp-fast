@@ -7,6 +7,7 @@ package runtime
 
 import (
 	"fmt"
+	"regexp"
 	goruntime "runtime"
 	"sort"
 	"strings"
@@ -90,11 +91,13 @@ func resolveVersion(k Kind, v string) (string, error) {
 	if full, ok := table[v]; ok {
 		return full, nil
 	}
-	if strings.Count(v, ".") == 2 {
+	if exactVersionRe.MatchString(v) {
 		return v, nil
 	}
 	return "", errs.New(errs.InvalidInput, "unsupported %s version %q", k, v).WithHint("available: %s (or an exact x.y.z release, or \"system\")", strings.Join(Available(k), ", "))
 }
+
+var exactVersionRe = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
 
 // platform describes the host in the naming schemes used by upstream download sites.
 type platform struct {

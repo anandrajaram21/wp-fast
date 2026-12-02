@@ -107,3 +107,14 @@ func TestExtractRejectsEscapes(t *testing.T) {
 		}
 	}
 }
+
+func TestExtractRejectsSymlinkChains(t *testing.T) {
+	archive := tarGz(t, []tar.Header{
+		{Name: "a", Typeflag: tar.TypeSymlink, Linkname: "."},
+		{Name: "a/b", Typeflag: tar.TypeSymlink, Linkname: ".."},
+		{Name: "b/x", Typeflag: tar.TypeReg, Mode: 0o644},
+	}, map[string]string{"b/x": "escaped"})
+	if err := extract(archive, t.TempDir(), 0); err == nil {
+		t.Fatal("writing through a symlink chain must be rejected")
+	}
+}

@@ -68,7 +68,7 @@ func registerDBTools(s *mcp.Server, a *app.App) {
 		func(ctx context.Context, in SiteInput) (*db.Result, error) { return a.Tables(ctx, in.Site) })
 	tool(s, "db_schema", "Describe table", "Describe a table's columns (types, keys, defaults).", readOnly,
 		func(ctx context.Context, in SchemaInput) (*db.Result, error) { return a.Schema(ctx, in.Site, in.Table) })
-	tool(s, "db_export", "Export database", "Dump the site database to a .sql or .sql.gz file.", readOnly,
+	tool(s, "db_export", "Export database", "Dump the site database to a .sql or .sql.gz file (default: app/sql/<name>-<time>.sql inside the site).", mutating,
 		func(ctx context.Context, in DBExportInput) (*app.ExportResult, error) {
 			return a.ExportDB(ctx, in.Site, in.File, nil)
 		})

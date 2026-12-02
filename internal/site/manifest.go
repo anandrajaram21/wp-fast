@@ -9,6 +9,8 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/anandrajaram21/wp-fast/internal/tld"
+
 	"github.com/anandrajaram21/wp-fast/internal/errs"
 	"github.com/anandrajaram21/wp-fast/internal/fsutil"
 )
@@ -54,6 +56,9 @@ func ParseDatabaseSpec(s string) (DatabaseSpec, error) {
 	if version == "" {
 		version = map[string]string{EngineMySQL: "8.4", EngineMariaDB: "11.4"}[engine]
 	}
+	if version != SystemVersion && !versionRe.MatchString(version) {
+		return DatabaseSpec{}, errs.New(errs.InvalidInput, "invalid %s version %q", engine, version).WithHint("use e.g. %s:8.4 or %s:system", engine, engine)
+	}
 	return DatabaseSpec{Engine: engine, Version: version}, nil
 }
 
@@ -71,16 +76,18 @@ type Manifest struct {
 }
 
 var (
-	nameRe   = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
-	domainRe = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}$`)
-	phpRe    = regexp.MustCompile(`^\d+\.\d+(\.\d+)?$`)
+	nameRe    = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+	domainRe  = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}$`)
+	phpRe     = regexp.MustCompile(`^\d+\.\d+(\.\d+)?$`)
+	versionRe = regexp.MustCompile(`^\d+\.\d+(\.\d+)?$`)
 )
 
 // ValidName reports whether s is a valid site name.
 func ValidName(s string) bool { return nameRe.MatchString(s) }
 
 // ValidDomain reports whether s is a valid hostname for a site.
-func ValidDomain(s string) bool { return len(s) <= 253 && domainRe.MatchString(s) }
+// Only reserved local TLDs (.local, .test, …) are allowed; see package tld.
+func ValidDomain(s string) bool { return len(s) <= 253 && domainRe.MatchString(s) && tld.IsLocal(s) }
 
 // Slugify turns an arbitrary string (e.g. a directory name) into a valid site name.
 func Slugify(s string) string {
@@ -116,7 +123,7 @@ func (m *Manifest) Validate() error {
 	}
 	for _, d := range append([]string{m.Domain}, m.Aliases...) {
 		if !ValidDomain(d) {
-			return errs.New(errs.InvalidInput, "invalid domain %q", d)
+			return errs.New(errs.InvalidInput, "invalid domain %q", d).WithHint("domains must end in %s", tld.List())
 		}
 	}
 	if m.PHP != SystemVersion && !phpRe.MatchString(m.PHP) {
@@ -147,6 +154,10 @@ func ReadManifest(dir string) (*Manifest, error) {
 	}
 	if m.WebRoot == "" {
 		m.WebRoot = DefaultWebRoot
+	}
+	// wpf.json may arrive via git; never trust it (e.g. a webroot of "../..").
+	if err := m.Validate(); err != nil {
+		return nil, errs.Wrap(err, errs.InvalidInput, "%s in %s", ManifestFile, dir)
 	}
 	return m, nil
 }

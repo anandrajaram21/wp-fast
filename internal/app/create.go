@@ -69,7 +69,16 @@ func (a *App) Create(ctx context.Context, o CreateOptions) (*CreateResult, error
 	if err != nil {
 		return nil, err
 	}
-	createdDir := !fsutil.Exists(dir)
+	// Claim the directory atomically so a concurrent create can never clean up our site.
+	createdDir := false
+	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
+		return nil, err
+	}
+	if err := os.Mkdir(dir, 0o755); err == nil {
+		createdDir = true
+	} else if !os.IsExist(err) {
+		return nil, err
+	}
 	entry, layoutErr := a.layoutSite(ctx, dir, m, o)
 	if layoutErr != nil {
 		if createdDir {
@@ -172,6 +181,9 @@ func (a *App) planSite(o CreateOptions) (string, *site.Manifest, error) {
 		return "", nil, errs.New(errs.InvalidInput, "%q is reserved", name).WithHint("pick another name")
 	}
 
+	if err := a.checkSiteDir(dir); err != nil {
+		return "", nil, err
+	}
 	if fsutil.Exists(filepath.Join(dir, site.ManifestFile)) && !o.Adopt {
 		return "", nil, errs.New(errs.Conflict, "%s already contains a wpf site", dir).WithHint("use `wpf init` inside it to register it on this machine")
 	}
@@ -361,4 +373,38 @@ func (a *App) installWordPress(ctx context.Context, s *site.Site, cli wp.CLI, o 
 	}
 	_, err := cli.Run(ctx, "option", "update", "permalink_structure", "/%postname%/")
 	return err
+}
+
+// checkSiteDir refuses directories that must never become a site, because deleting the site
+// deletes its directory: the filesystem root, the home directory or any of its ancestors, and
+// directories that contain or are inside another registered site.
+func (a *App) checkSiteDir(dir string) error {
+	home, _ := os.UserHomeDir()
+	if home != "" {
+		if r, err := filepath.EvalSymlinks(home); err == nil {
+			home = r
+		}
+	}
+	if dir == "/" || dir == home || (home != "" && strings.HasPrefix(home, dir+string(filepath.Separator))) {
+		return errs.New(errs.InvalidInput, "refusing to use %s as a site directory", dir).WithHint("create the site in its own directory, e.g. `wpf create mysite`")
+	}
+	entries, err := a.Registry.List()
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		p := e.Path
+		if r, err := filepath.EvalSymlinks(p); err == nil {
+			p = r
+		}
+		switch {
+		case p == dir:
+			// Re-registering the same directory is reported as a conflict by the registry.
+		case strings.HasPrefix(p, dir+string(filepath.Separator)):
+			return errs.New(errs.Conflict, "%s contains the site %q", dir, e.Name).WithHint("choose a directory that holds no other site")
+		case strings.HasPrefix(dir, p+string(filepath.Separator)):
+			return errs.New(errs.Conflict, "%s is inside the site %q", dir, e.Name).WithHint("choose a directory outside other sites")
+		}
+	}
+	return nil
 }

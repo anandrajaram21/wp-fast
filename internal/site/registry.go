@@ -142,16 +142,29 @@ func (r *Registry) Find(query, cwd string) (Entry, error) {
 			return e, nil
 		}
 	}
-	if strings.ContainsAny(query, "/.~") {
+	// Path lookup only for things that are unambiguously paths and exist, so a mistyped or
+	// already-deleted domain ("old.local") never falls back to the site containing cwd.
+	if looksLikePath(query) {
 		p := query
+		if strings.HasPrefix(p, "~/") {
+			if home, err := os.UserHomeDir(); err == nil {
+				p = filepath.Join(home, p[2:])
+			}
+		}
 		if !filepath.IsAbs(p) {
 			p = filepath.Join(cwd, p)
 		}
-		if e, ok := containing(entries, p); ok {
-			return e, nil
+		if _, err := os.Stat(p); err == nil {
+			if e, ok := containing(entries, p); ok {
+				return e, nil
+			}
 		}
 	}
 	return Entry{}, errs.New(errs.NotFound, "site %q not found", query).WithHint("run `wpf list` to see sites")
+}
+
+func looksLikePath(q string) bool {
+	return q == "." || q == ".." || strings.HasPrefix(q, "/") || strings.HasPrefix(q, "./") || strings.HasPrefix(q, "../") || strings.HasPrefix(q, "~/")
 }
 
 // containing returns the entry whose path contains dir (deepest match).

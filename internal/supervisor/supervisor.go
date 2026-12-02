@@ -122,17 +122,25 @@ func (s *Supervisor) launch(p *proc) error {
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	// Start under the lock so a concurrent Stop either prevents the launch or sees the new
+	// process; a stop requested during a crash-restart backoff is never lost.
+	p.mu.Lock()
+	if p.stopping {
+		p.mu.Unlock()
+		logFile.Close()
+		return errs.New(errs.Cancelled, "%s was stopped", spec.Name)
+	}
 	if err := cmd.Start(); err != nil {
+		p.mu.Unlock()
 		logFile.Close()
 		return errs.Wrap(err, errs.ProcessFailed, "start %s", spec.Name)
 	}
+	exited := make(chan struct{})
+	p.cmd, p.state, p.exited = cmd, StateStarting, exited
+	p.mu.Unlock()
 	if spec.PIDFile != "" {
 		_ = os.WriteFile(spec.PIDFile, []byte(strconv.Itoa(cmd.Process.Pid)+"\n"), 0o644)
 	}
-	exited := make(chan struct{})
-	p.mu.Lock()
-	p.cmd, p.state, p.exited, p.stopping = cmd, StateStarting, exited, false
-	p.mu.Unlock()
 
 	go func() {
 		err := cmd.Wait()
@@ -188,14 +196,21 @@ func (s *Supervisor) onExit(p *proc, cmd *exec.Cmd, err error) {
 	time.Sleep(delay)
 	p.mu.Lock()
 	cancelled := p.stopping || p.cmd != cmd
+	if p.stopping && p.cmd == cmd {
+		p.state = StateStopped
+	}
 	p.mu.Unlock()
 	if cancelled {
 		return
 	}
 	if err := s.launch(p); err != nil {
-		s.logf("restart %s: %v", p.spec.Name, err)
 		p.mu.Lock()
-		p.state = StateFailed
+		if errs.Is(err, errs.Cancelled) {
+			p.state = StateStopped
+		} else {
+			s.logf("restart %s: %v", p.spec.Name, err)
+			p.state = StateFailed
+		}
 		p.mu.Unlock()
 		return
 	}
@@ -360,8 +375,9 @@ func Tail(path string, n int) string {
 }
 
 // KillStale terminates a process left behind by a previous daemon, identified by a pid file.
-// The process is only signalled if its executable name matches exeBase, guarding against pid reuse.
-func KillStale(pidFile, exeBase string) {
+// The process is only signalled if its executable name is one of exeBases, guarding against
+// pid reuse.
+func KillStale(pidFile string, exeBases ...string) {
 	data, err := os.ReadFile(pidFile)
 	if err != nil {
 		return
@@ -375,7 +391,7 @@ func KillStale(pidFile, exeBase string) {
 		return
 	}
 	out, err := exec.Command("ps", "-o", "comm=", "-p", strconv.Itoa(pid)).Output()
-	if err != nil || filepath.Base(strings.TrimSpace(string(out))) != exeBase {
+	if err != nil || !contains(exeBases, filepath.Base(strings.TrimSpace(string(out)))) {
 		return
 	}
 	_ = syscall.Kill(pid, syscall.SIGTERM)
@@ -387,4 +403,13 @@ func KillStale(pidFile, exeBase string) {
 	}
 	_ = syscall.Kill(-pid, syscall.SIGKILL)
 	_ = syscall.Kill(pid, syscall.SIGKILL)
+}
+
+func contains(list []string, s string) bool {
+	for _, x := range list {
+		if x == s {
+			return true
+		}
+	}
+	return false
 }

@@ -71,7 +71,14 @@ opcache.revalidate_freq = 0
 // WritePHPConfig writes php.ini (FPM), php-cli.ini and php-fpm.conf, and creates the
 // directories PHP needs.
 func WritePHPConfig(l Layout, o PHPOptions) error {
-	for _, d := range []string{l.Run, l.Sessions(), l.LoginDir(), filepath.Dir(l.PHPErrorLog()), l.PHPOverridesDir()} {
+	// The run dir holds sockets, sessions and login tokens: keep it private to this user.
+	if err := os.MkdirAll(l.Run, 0o700); err != nil {
+		return err
+	}
+	if err := os.Chmod(l.Run, 0o700); err != nil {
+		return err
+	}
+	for _, d := range []string{l.Sessions(), l.LoginDir(), filepath.Dir(l.PHPErrorLog()), l.PHPOverridesDir()} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			return err
 		}

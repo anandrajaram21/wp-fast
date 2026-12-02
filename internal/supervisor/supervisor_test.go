@@ -100,3 +100,30 @@ func TestTail(t *testing.T) {
 		t.Fatalf("Tail = %q", got)
 	}
 }
+
+// A Stop issued while a crashed process waits out its restart backoff must prevent the restart.
+func TestStopDuringRestartBackoff(t *testing.T) {
+	dir := t.TempDir()
+	counter := filepath.Join(dir, "count")
+	s := New(nil)
+	if err := s.Start(context.Background(), Spec{
+		Name:    "t/backoff",
+		Path:    "/bin/sh",
+		Args:    []string{"-c", "echo x >> " + counter + "; sleep 0.2; exit 1"},
+		LogPath: filepath.Join(dir, "log"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(400 * time.Millisecond) // crashed; now in the 1s backoff
+	if err := s.Stop(context.Background(), "t/backoff"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(1500 * time.Millisecond)
+	b, _ := os.ReadFile(counter)
+	if n := strings.Count(string(b), "x"); n != 1 {
+		t.Fatalf("process started %d times; the stop during backoff was lost", n)
+	}
+	if st, _ := s.Status("t/backoff"); st != StateStopped {
+		t.Fatalf("state = %s, want stopped", st)
+	}
+}

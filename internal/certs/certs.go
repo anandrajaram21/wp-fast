@@ -24,6 +24,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/anandrajaram21/wp-fast/internal/tld"
+
 	"github.com/anandrajaram21/wp-fast/internal/errs"
 	"github.com/anandrajaram21/wp-fast/internal/fsutil"
 	"github.com/anandrajaram21/wp-fast/internal/hosts"
@@ -120,6 +122,9 @@ func create(dir string) error {
 		IsCA:                  true,
 		MaxPathLen:            0,
 		MaxPathLenZero:        true,
+		// Even if the CA key leaked, it could only vouch for reserved local domains.
+		PermittedDNSDomainsCritical: true,
+		PermittedDNSDomains:         tld.Allowed,
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
 	if err != nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/anandrajaram21/wp-fast/internal/daemon"
 	"github.com/anandrajaram21/wp-fast/internal/errs"
@@ -144,7 +145,12 @@ func (a *App) Delete(ctx context.Context, query string, keepFiles bool) (*Delete
 	}
 	_ = os.RemoveAll(a.Paths.SiteRun(s.ID))
 	if !keepFiles {
-		// Only delete directories that are recognisably wpf sites.
+		// Only delete directories that are recognisably wpf sites, and never home or root.
+		home, _ := os.UserHomeDir()
+		if s.Path == "/" || s.Path == home || (home != "" && strings.HasPrefix(home, s.Path+string(filepath.Separator))) {
+			res.Warnings = append(res.Warnings, "refused to delete "+s.Path+"; remove the site files manually")
+			return res, nil
+		}
 		if _, err := os.Stat(filepath.Join(s.Path, site.ManifestFile)); err == nil {
 			if err := os.RemoveAll(s.Path); err != nil {
 				return res, errs.Wrap(err, errs.Internal, "delete %s", s.Path)

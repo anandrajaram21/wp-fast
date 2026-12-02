@@ -88,7 +88,7 @@ func (a *App) Setup(ctx context.Context, o SetupOptions) (*Report, error) {
 	// 2. Hosts-file helper (lets wpf add site domains to /etc/hosts without prompting).
 	if helper.Installed() {
 		r.add(Step{Name: "hosts-helper", OK: true, Detail: "installed at " + helper.InstallPath})
-	} else if err := a.installHelper(ctx, sudo); err != nil {
+	} else if err := a.installHelper(ctx); err != nil {
 		r.add(Step{Name: "hosts-helper", OK: false, Detail: errs.As(err).Message, Fix: "run `wpf setup` in a terminal"})
 	} else {
 		r.add(Step{Name: "hosts-helper", OK: true, Detail: "installed at " + helper.InstallPath})
@@ -148,7 +148,7 @@ func (a *App) Setup(ctx context.Context, o SetupOptions) (*Report, error) {
 	return r, nil
 }
 
-func (a *App) installHelper(ctx context.Context, sudo func([][]string) error) error {
+func (a *App) installHelper(ctx context.Context) error {
 	u, err := user.Current()
 	if err != nil {
 		return err
@@ -160,13 +160,20 @@ func (a *App) installHelper(ctx context.Context, sudo func([][]string) error) er
 	if r, err := filepath.EvalSymlinks(exe); err == nil {
 		exe = r
 	}
-	tmp, cleanup, err := helper.PrepareSudoers(u.Username)
+	if err := helper.SecureParents(); err != nil {
+		return err
+	}
+	steps, err := helper.InstallSteps(exe, u.Username)
 	if err != nil {
 		return err
 	}
-	defer cleanup()
 	a.Logf("installing the hosts-file helper (administrator password may be requested)")
-	return sudo(helper.InstallCommands(exe, tmp))
+	for _, st := range steps {
+		if err := privileged.Sudo(ctx, a.Interactive, strings.NewReader(st.Stdin), st.Args[0], st.Args[1:]...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func ensureLinuxPorts(ctx context.Context, interactive bool) error {

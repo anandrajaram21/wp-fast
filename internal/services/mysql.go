@@ -35,6 +35,7 @@ type cnfParams struct {
 	logError string
 	port     int // 0 disables TCP
 	include  string
+	filesDir string // the only directory LOAD DATA / SELECT INTO OUTFILE may touch
 }
 
 // myCnf renders a low-footprint server config tuned for local development.
@@ -63,6 +64,9 @@ func myCnf(p cnfParams) string {
 	w("max_allowed_packet = 256M")
 	w("character-set-server = utf8mb4")
 	w("local_infile = OFF")
+	if p.filesDir != "" {
+		w("secure_file_priv = %s", p.filesDir)
+	}
 	if p.db.Engine == site.EngineMariaDB {
 		w("innodb_log_file_size = 16M")
 	} else {
@@ -92,7 +96,7 @@ func WriteMySQLConfig(l Layout, o DBOptions) error {
 	if fsutil.Exists(l.MySQLOverrides()) {
 		include = l.MySQLOverrides()
 	}
-	cnf := myCnf(cnfParams{db: o.DB, datadir: l.Site.DataDir(), socket: l.MySQLSocket(), pidFile: l.MySQLPID(), logError: l.MySQLLog(), port: o.Port, include: include})
+	cnf := myCnf(cnfParams{db: o.DB, datadir: l.Site.DataDir(), socket: l.MySQLSocket(), pidFile: l.MySQLPID(), logError: l.MySQLLog(), port: o.Port, include: include, filesDir: l.Run})
 	return fsutil.WriteFileAtomic(l.MySQLConf(), []byte(cnf), 0o644)
 }
 
@@ -138,7 +142,9 @@ func EnsureDataDir(ctx context.Context, p paths.Paths, l Layout, o DBOptions, lo
 }
 
 func templateDir(p paths.Paths, d *runtime.Database) string {
-	name := d.Engine + "-" + d.Version
+	// templateSchema is bumped whenever the template's users/settings change, so stale templates are rebuilt.
+	const templateSchema = "t2"
+	name := d.Engine + "-" + d.Version + "-" + templateSchema
 	if d.System {
 		name += "-system-" + strconv.FormatUint(uint64(hashString(d.Server)), 36)
 	}
@@ -172,6 +178,7 @@ func ensureTemplate(ctx context.Context, p paths.Paths, d *runtime.Database, log
 		socket:   filepath.Join(work, "s.sock"),
 		pidFile:  filepath.Join(work, "pid"),
 		logError: filepath.Join(work, "error.log"),
+		filesDir: work,
 	}
 	cnfPath := filepath.Join(work, "my.cnf")
 	if err := os.WriteFile(cnfPath, []byte(myCnf(params)), 0o644); err != nil {
@@ -215,8 +222,11 @@ func ensureTemplate(ctx context.Context, p paths.Paths, d *runtime.Database, log
 	}
 	setup := []string{
 		fmt.Sprintf("ALTER USER 'root'@'localhost' IDENTIFIED BY '%s'", db.Password),
-		fmt.Sprintf("CREATE USER IF NOT EXISTS 'root'@'%%' IDENTIFIED BY '%s'", db.Password),
-		"GRANT ALL PRIVILEGES ON *.* TO 'root'@'%' WITH GRANT OPTION",
+		// TCP access for GUI tools, loopback only (the server also binds 127.0.0.1 only).
+		fmt.Sprintf("CREATE USER IF NOT EXISTS 'root'@'127.0.0.1' IDENTIFIED BY '%s'", db.Password),
+		"GRANT ALL PRIVILEGES ON *.* TO 'root'@'127.0.0.1' WITH GRANT OPTION",
+		fmt.Sprintf("CREATE USER IF NOT EXISTS 'root'@'::1' IDENTIFIED BY '%s'", db.Password),
+		"GRANT ALL PRIVILEGES ON *.* TO 'root'@'::1' WITH GRANT OPTION",
 		fmt.Sprintf("CREATE DATABASE IF NOT EXISTS %s CHARACTER SET utf8mb4", db.QuoteIdent(db.Name)),
 		"FLUSH PRIVILEGES",
 	}

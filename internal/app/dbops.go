@@ -81,16 +81,20 @@ func (a *App) dump(ctx context.Context, s *site.Site, p *prepared, file string, 
 
 	out := w
 	var f *os.File
+	final := file
 	if file != "-" {
 		if !filepath.IsAbs(file) {
-			file = filepath.Join(a.Cwd, file)
+			final = filepath.Join(a.Cwd, file)
 		}
-		if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(final), 0o755); err != nil {
 			return nil, err
 		}
-		if f, err = os.Create(file); err != nil {
+		// Write next to the target and rename on success, so a failed dump never clobbers
+		// an existing file.
+		if f, err = os.CreateTemp(filepath.Dir(final), "."+filepath.Base(final)+".tmp-*"); err != nil {
 			return nil, err
 		}
+		defer os.Remove(f.Name())
 		defer f.Close()
 		out = f
 	}
@@ -105,9 +109,6 @@ func (a *App) dump(ctx context.Context, s *site.Site, p *prepared, file string, 
 	var stderr strings.Builder
 	cmd.Stdout, cmd.Stderr = dest, &stderr
 	if err := cmd.Run(); err != nil {
-		if f != nil {
-			_ = os.Remove(file)
-		}
 		return nil, errs.New(errs.ProcessFailed, "database export failed: %s", strings.TrimSpace(stderr.String()))
 	}
 	if gz != nil {
@@ -115,7 +116,15 @@ func (a *App) dump(ctx context.Context, s *site.Site, p *prepared, file string, 
 			return nil, err
 		}
 	}
-	return &ExportResult{File: file, Bytes: counter.n}, nil
+	if f != nil {
+		if err := f.Close(); err != nil {
+			return nil, err
+		}
+		if err := os.Rename(f.Name(), final); err != nil {
+			return nil, err
+		}
+	}
+	return &ExportResult{File: final, Bytes: counter.n}, nil
 }
 
 type countingWriter struct {

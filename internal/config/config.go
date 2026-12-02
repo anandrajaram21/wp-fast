@@ -6,6 +6,8 @@ import (
 	"os"
 	"regexp"
 
+	"github.com/anandrajaram21/wp-fast/internal/tld"
+
 	"github.com/anandrajaram21/wp-fast/internal/fsutil"
 )
 
@@ -62,8 +64,8 @@ var tldRe = regexp.MustCompile(`^[a-z][a-z0-9-]{0,62}$`)
 
 // Validate checks the configuration for obvious mistakes.
 func (c Config) Validate() error {
-	if !tldRe.MatchString(c.TLD) {
-		return fmt.Errorf("invalid tld %q", c.TLD)
+	if !tldRe.MatchString(c.TLD) || !tld.IsAllowed(c.TLD) {
+		return fmt.Errorf("invalid tld %q (allowed: %s)", c.TLD, tld.List())
 	}
 	for name, p := range map[string]int{"http_port": c.HTTPPort, "https_port": c.HTTPSPort, "mail_smtp_port": c.MailSMTPPort, "mail_http_port": c.MailHTTPPort, "first_db_port": c.FirstDBPort} {
 		if p <= 0 || p > 65535 {

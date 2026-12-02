@@ -108,6 +108,13 @@ func TestRegistryAddFind(t *testing.T) {
 	if _, err := r.Find("", root); !errs.Is(err, errs.Usage) {
 		t.Errorf("cwd outside sites should be a usage error, got %v", err)
 	}
+	// A domain-like query that matches nothing must not resolve to the site containing cwd.
+	if _, err := r.Find("old.local", siteDir); !errs.Is(err, errs.NotFound) {
+		t.Errorf("unknown domain inside a site dir should be not_found, got %v", err)
+	}
+	if e, err := r.Find(".", siteDir); err != nil || e.ID != a.ID {
+		t.Errorf("Find(\".\") inside site = %v, %v", e.ID, err)
+	}
 	if _, err := r.Find("nope", "/"); !errs.Is(err, errs.NotFound) {
 		t.Errorf("unknown site should be not_found, got %v", err)
 	}
@@ -130,5 +137,13 @@ func TestURLs(t *testing.T) {
 	s.Manifest.HTTPS = false
 	if got := NewURLs(8080, 8443).Home(s); got != "http://shop.local:8080" {
 		t.Errorf("http custom port: %s", got)
+	}
+}
+
+func TestReadManifestRejectsEscapingWebroot(t *testing.T) {
+	dir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dir, ManifestFile), []byte(`{"name":"x","domain":"x.local","php":"8.4","database":{"engine":"mysql","version":"8.4"},"webroot":"../.."}`), 0o644)
+	if _, err := ReadManifest(dir); err == nil {
+		t.Fatal("a manifest pointing the webroot outside the site must be rejected")
 	}
 }
