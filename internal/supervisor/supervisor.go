@@ -75,21 +75,28 @@ func New(logf output.Logf) *Supervisor {
 // Start launches the process and blocks until it is ready. Starting a running process is a no-op.
 func (s *Supervisor) Start(ctx context.Context, spec Spec) error {
 	s.mu.Lock()
-	p, ok := s.procs[spec.Name]
-	if ok {
-		p.mu.Lock()
-		st := p.state
-		p.mu.Unlock()
+	if old, ok := s.procs[spec.Name]; ok {
+		old.mu.Lock()
+		st := old.state
+		if st != StateRunning && st != StateStarting {
+			old.stopping = true // the replaced record must never relaunch
+		}
+		old.mu.Unlock()
 		if st == StateRunning || st == StateStarting {
 			s.mu.Unlock()
 			return nil
 		}
 	}
-	p = &proc{spec: spec}
+	// Mark the new record as starting while still holding s.mu, so concurrent Start calls
+	// for the same name see it and don't launch (and orphan) a duplicate process.
+	p := &proc{spec: spec, state: StateStarting}
 	s.procs[spec.Name] = p
 	s.mu.Unlock()
 
 	if err := s.launch(p); err != nil {
+		p.mu.Lock()
+		p.state = StateFailed
+		p.mu.Unlock()
 		return err
 	}
 	if err := waitReady(ctx, p); err != nil {

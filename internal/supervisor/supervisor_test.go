@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -125,5 +126,31 @@ func TestStopDuringRestartBackoff(t *testing.T) {
 	}
 	if st, _ := s.Status("t/backoff"); st != StateStopped {
 		t.Fatalf("state = %s, want stopped", st)
+	}
+}
+
+// Concurrent Start calls for the same name must launch exactly one process.
+func TestConcurrentStartLaunchesOnce(t *testing.T) {
+	dir := t.TempDir()
+	counter := filepath.Join(dir, "count")
+	s := New(nil)
+	spec := Spec{
+		Name:    "t/once",
+		Path:    "/bin/sh",
+		Args:    []string{"-c", "echo x >> " + counter + "; exec sleep 30"},
+		LogPath: filepath.Join(dir, "log"),
+		Ready:   func(context.Context) error { return nil },
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); _ = s.Start(context.Background(), spec) }()
+	}
+	wg.Wait()
+	time.Sleep(200 * time.Millisecond)
+	_ = s.Stop(context.Background(), "t/once")
+	b, _ := os.ReadFile(counter)
+	if n := strings.Count(string(b), "x"); n != 1 {
+		t.Fatalf("launched %d processes, want 1", n)
 	}
 }
