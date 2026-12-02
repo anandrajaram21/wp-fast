@@ -186,8 +186,7 @@ func (c *Client) spawn(ctx context.Context) error {
 	deadline := time.After(20 * time.Second)
 	for {
 		if _, err := c.Status(ctx); err == nil {
-			_ = cmd.Process.Release()
-			return nil
+			return nil // the daemon is detached (setsid) and outlives this process
 		}
 		select {
 		case <-exited:

@@ -42,10 +42,13 @@ type Daemon struct {
 	logger  *log.Logger
 	started time.Time
 
-	mu      sync.Mutex      // serializes site lifecycle operations
+	mu      sync.Mutex      // guards desired, errors and route updates
 	desired map[string]bool // site ids that should be running
 	errors  map[string]string
 	logs    *logFiles
+
+	siteMu    sync.Mutex             // guards siteLocks
+	siteLocks map[string]*sync.Mutex // serializes lifecycle operations per site
 
 	shutdown  chan bool // value: keep state
 	keepState bool
@@ -74,17 +77,18 @@ func Run(ctx context.Context, p paths.Paths) (err error) {
 	}
 	logger := log.New(os.Stderr, "wpfd ", log.LstdFlags)
 	d := &Daemon{
-		paths:    p,
-		cfg:      cfg,
-		reg:      site.NewRegistry(p.Registry()),
-		rt:       runtime.NewManager(p, logger.Printf),
-		sup:      supervisor.New(logger.Printf),
-		logger:   logger,
-		started:  time.Now(),
-		desired:  map[string]bool{},
-		errors:   map[string]string{},
-		logs:     newLogFiles(),
-		shutdown: make(chan bool, 1),
+		paths:     p,
+		cfg:       cfg,
+		reg:       site.NewRegistry(p.Registry()),
+		rt:        runtime.NewManager(p, logger.Printf),
+		sup:       supervisor.New(logger.Printf),
+		logger:    logger,
+		started:   time.Now(),
+		desired:   map[string]bool{},
+		errors:    map[string]string{},
+		siteLocks: map[string]*sync.Mutex{},
+		logs:      newLogFiles(),
+		shutdown:  make(chan bool, 1),
 	}
 	d.rt.Offline = true
 	d.cleanupStale()
@@ -184,11 +188,31 @@ func (d *Daemon) restore() {
 	if err := fsutil.ReadJSON(d.paths.DaemonState(), &st); err != nil {
 		return
 	}
+	var wg sync.WaitGroup
 	for _, id := range st.Running {
-		if _, err := d.startSite(context.Background(), id); err != nil {
-			d.logger.Printf("restore site %s: %v", id, err)
-		}
+		wg.Add(1)
+		go func(id string) {
+			defer wg.Done()
+			if _, err := d.startSite(context.Background(), id); err != nil {
+				d.logger.Printf("restore site %s: %v", id, err)
+			}
+		}(id)
 	}
+	wg.Wait()
+}
+
+// lockSite serializes lifecycle operations on one site while letting different sites
+// start and stop in parallel. It returns the unlock function.
+func (d *Daemon) lockSite(id string) func() {
+	d.siteMu.Lock()
+	l, ok := d.siteLocks[id]
+	if !ok {
+		l = &sync.Mutex{}
+		d.siteLocks[id] = l
+	}
+	d.siteMu.Unlock()
+	l.Lock()
+	return l.Unlock
 }
 
 func (d *Daemon) saveState() {
@@ -227,16 +251,20 @@ func (d *Daemon) ensureMailpit(ctx context.Context) error {
 }
 
 func (d *Daemon) startSite(ctx context.Context, id string) (SiteStatus, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	unlock := d.lockSite(id)
+	defer unlock()
 	s, err := d.loadSite(id)
 	if err != nil {
 		return SiteStatus{}, err
 	}
 	err = d.startSiteLocked(ctx, s)
 	if err != nil {
-		d.errors[id] = errs.As(err).Message
 		d.sup.StopPrefix(context.Background(), id+"/")
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if err != nil {
+		d.errors[id] = errs.As(err).Message
 	} else {
 		delete(d.errors, id)
 		d.desired[id] = true
@@ -295,13 +323,15 @@ func (d *Daemon) startSiteLocked(ctx context.Context, s *site.Site) error {
 }
 
 func (d *Daemon) stopSite(ctx context.Context, id string) (SiteStatus, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	unlock := d.lockSite(id)
+	defer unlock()
 	name := id
 	if s, err := d.loadSite(id); err == nil {
 		name = s.Name
 	}
 	d.sup.StopPrefix(ctx, id+"/")
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	delete(d.desired, id)
 	delete(d.errors, id)
 	d.saveState()
@@ -315,6 +345,7 @@ func (d *Daemon) stopSite(ctx context.Context, id string) (SiteStatus, error) {
 
 func (d *Daemon) anyDesired() bool { return len(d.desired) > 0 }
 
+// siteStatus reports a site's state. Callers must hold d.mu.
 func (d *Daemon) siteStatus(id, name string) SiteStatus {
 	phpState, _ := d.sup.Status(id + "/php")
 	dbState, _ := d.sup.Status(id + "/db")
@@ -380,6 +411,8 @@ func (d *Daemon) status() Status {
 	mp, _ := d.sup.Status(services.MailpitName)
 	st.Mailpit = string(mp)
 	entries, _ := d.reg.List()
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	for _, e := range entries {
 		st.Sites = append(st.Sites, d.siteStatus(e.ID, e.Name))
 	}
