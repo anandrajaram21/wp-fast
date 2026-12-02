@@ -1,0 +1,194 @@
+// Package db talks to a site's database server over its unix socket.
+package db
+
+import (
+	"context"
+	"database/sql"
+	"encoding/base64"
+	"fmt"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/go-sql-driver/mysql"
+
+	"github.com/anandrajaram21/wp-fast/internal/errs"
+)
+
+// Credentials used for every site database. Local development only; they match common
+// local-WordPress conventions so imported sites and external tools work without setup.
+const (
+	User     = "root"
+	Password = "root"
+	Name     = "local"
+)
+
+// Conn identifies a database server.
+type Conn struct {
+	Socket   string
+	User     string
+	Password string
+	Database string
+}
+
+// ForSocket returns the standard site connection on socket.
+func ForSocket(socket string) Conn {
+	return Conn{Socket: socket, User: User, Password: Password, Database: Name}
+}
+
+// Open opens a connection pool.
+func Open(c Conn) (*sql.DB, error) {
+	cfg := mysql.NewConfig()
+	cfg.User = c.User
+	cfg.Passwd = c.Password
+	cfg.Net = "unix"
+	cfg.Addr = c.Socket
+	cfg.DBName = c.Database
+	cfg.Timeout = 5 * time.Second
+	cfg.MultiStatements = true
+	cfg.InterpolateParams = true
+	connector, err := mysql.NewConnector(cfg)
+	if err != nil {
+		return nil, err
+	}
+	db := sql.OpenDB(connector)
+	db.SetMaxOpenConns(4)
+	db.SetConnMaxLifetime(time.Minute)
+	return db, nil
+}
+
+// Ping checks that the server accepts connections with the given credentials.
+func Ping(ctx context.Context, c Conn) error {
+	d, err := Open(c)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.PingContext(ctx)
+}
+
+// Exec runs statements in order.
+func Exec(ctx context.Context, c Conn, stmts ...string) error {
+	d, err := Open(c)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	for _, s := range stmts {
+		if _, err := d.ExecContext(ctx, s); err != nil {
+			return fmt.Errorf("%s: %w", s, err)
+		}
+	}
+	return nil
+}
+
+// Result is the outcome of a query: rows for statements that return them, counts otherwise.
+type Result struct {
+	Columns      []string         `json:"columns,omitempty"`
+	Rows         []map[string]any `json:"rows,omitempty"`
+	RowCount     int              `json:"row_count"`
+	Truncated    bool             `json:"truncated,omitempty"`
+	RowsAffected int64            `json:"rows_affected,omitempty"`
+	LastInsertID int64            `json:"last_insert_id,omitempty"`
+}
+
+// Query runs one SQL statement. With readOnly, it executes inside a READ ONLY transaction that
+// is always rolled back, so writes are rejected by the server. At most limit rows are returned.
+func Query(ctx context.Context, c Conn, query string, readOnly bool, limit int) (*Result, error) {
+	d, err := Open(c)
+	if err != nil {
+		return nil, err
+	}
+	defer d.Close()
+	conn, err := d.Conn(ctx)
+	if err != nil {
+		return nil, errs.Wrap(err, errs.NotRunning, "connect to database").WithHint("is the site running? try `wpf start`")
+	}
+	defer conn.Close()
+
+	if readOnly {
+		tx, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			return nil, err
+		}
+		defer tx.Rollback() //nolint:errcheck // read-only transaction is always discarded
+		rows, err := tx.QueryContext(ctx, query)
+		if err != nil {
+			return nil, errs.Wrap(err, errs.InvalidInput, "query failed")
+		}
+		return collect(rows, limit)
+	}
+
+	if returnsRows(query) {
+		rows, err := conn.QueryContext(ctx, query)
+		if err != nil {
+			return nil, errs.Wrap(err, errs.InvalidInput, "query failed")
+		}
+		return collect(rows, limit)
+	}
+	res, err := conn.ExecContext(ctx, query)
+	if err != nil {
+		return nil, errs.Wrap(err, errs.InvalidInput, "statement failed")
+	}
+	out := &Result{}
+	out.RowsAffected, _ = res.RowsAffected()
+	out.LastInsertID, _ = res.LastInsertId()
+	return out, nil
+}
+
+func returnsRows(q string) bool {
+	q = strings.TrimLeft(strings.ToUpper(strings.TrimSpace(q)), "(")
+	for _, p := range []string{"SELECT", "SHOW", "DESCRIBE", "DESC ", "EXPLAIN", "WITH", "VALUES", "TABLE "} {
+		if strings.HasPrefix(q, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func collect(rows *sql.Rows, limit int) (*Result, error) {
+	defer rows.Close()
+	cols, err := rows.Columns()
+	if err != nil {
+		return nil, err
+	}
+	out := &Result{Columns: cols, Rows: []map[string]any{}}
+	vals := make([]any, len(cols))
+	ptrs := make([]any, len(cols))
+	for i := range vals {
+		ptrs[i] = &vals[i]
+	}
+	for rows.Next() {
+		if limit > 0 && out.RowCount >= limit {
+			out.Truncated = true
+			break
+		}
+		if err := rows.Scan(ptrs...); err != nil {
+			return nil, err
+		}
+		row := make(map[string]any, len(cols))
+		for i, c := range cols {
+			row[c] = convert(vals[i])
+		}
+		out.Rows = append(out.Rows, row)
+		out.RowCount++
+	}
+	return out, rows.Err()
+}
+
+func convert(v any) any {
+	switch x := v.(type) {
+	case []byte:
+		if utf8.Valid(x) {
+			return string(x)
+		}
+		return "base64:" + base64.StdEncoding.EncodeToString(x)
+	case time.Time:
+		return x.Format(time.RFC3339)
+	default:
+		return x
+	}
+}
+
+// QuoteIdent quotes a MySQL identifier.
+func QuoteIdent(s string) string { return "`" + strings.ReplaceAll(s, "`", "``") + "`" }

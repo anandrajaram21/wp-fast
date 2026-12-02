@@ -9,7 +9,7 @@ default:
 
 # Build the wpf binary into ./bin
 build:
-    go build -trimpath -ldflags "-s -w -X main.version={{version}}" -o bin/wpf ./cmd/wpf
+    go build -trimpath -ldflags "-s -w -X github.com/anandrajaram21/wp-fast/internal/buildinfo.Version={{version}}" -o bin/wpf ./cmd/wpf
 
 # Run wpf with arguments, e.g. `just run version`
 run *args: build
@@ -17,7 +17,11 @@ run *args: build
 
 # Run unit tests
 test *args:
-    gotestsum --format pkgname -- -race=false ./... {{args}}
+    gotestsum --format pkgname -- ./... {{args}}
+
+# End-to-end test with real PHP/MySQL/HTTPS (downloads runtimes on first run; uses ports 18080/18443)
+test-integration:
+    go test -tags integration -count=1 -timeout 20m -v ./internal/app/ -run TestSiteLifecycle
 
 # Lint with golangci-lint
 lint:
@@ -25,8 +29,8 @@ lint:
 
 # Format Go and Nix sources
 fmt:
-    gofmt -w .
-    goimports -w .
+    gofmt -w cmd internal
+    goimports -w cmd internal
     nixfmt flake.nix
 
 # Everything an agent should run before committing

@@ -1,0 +1,141 @@
+package mcp
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/anandrajaram21/wp-fast/internal/app"
+	"github.com/anandrajaram21/wp-fast/internal/errs"
+)
+
+// SiteInput identifies a site.
+type SiteInput struct {
+	Site string `json:"site" jsonschema:"site name, domain, id or directory path"`
+}
+
+// SitesOutput wraps the site list.
+type SitesOutput struct {
+	Sites []app.SiteSummary `json:"sites"`
+}
+
+// CreateInput configures site_create.
+type CreateInput struct {
+	Name          string `json:"name" jsonschema:"site name: lowercase letters, digits and dashes; the domain becomes <name>.local"`
+	Dir           string `json:"dir,omitempty" jsonschema:"directory for the site; defaults to ~/Sites/<name>"`
+	Domain        string `json:"domain,omitempty" jsonschema:"custom domain, e.g. shop.local"`
+	PHP           string `json:"php,omitempty" jsonschema:"PHP version, e.g. 8.3 or 8.4"`
+	Database      string `json:"database,omitempty" jsonschema:"database engine:version, e.g. mysql:8.4 or mariadb:11.4"`
+	HTTPS         *bool  `json:"https,omitempty" jsonschema:"serve over HTTPS (default true)"`
+	Title         string `json:"title,omitempty" jsonschema:"site title"`
+	AdminUser     string `json:"admin_user,omitempty" jsonschema:"admin username (default admin)"`
+	AdminPassword string `json:"admin_password,omitempty" jsonschema:"admin password (default password)"`
+	AdminEmail    string `json:"admin_email,omitempty" jsonschema:"admin email"`
+	WordPress     string `json:"wordpress,omitempty" jsonschema:"WordPress version (default latest)"`
+	Multisite     string `json:"multisite,omitempty" jsonschema:"subdirectory or subdomain to create a multisite network"`
+	Blueprint     string `json:"blueprint,omitempty" jsonschema:"create from a saved blueprint (see blueprint_list)"`
+}
+
+// DeleteInput configures site_delete.
+type DeleteInput struct {
+	Site      string `json:"site" jsonschema:"site name, domain, id or directory path"`
+	KeepFiles bool   `json:"keep_files,omitempty" jsonschema:"unregister the site but keep its directory and database files"`
+	Confirm   bool   `json:"confirm" jsonschema:"must be true; deletion is irreversible"`
+}
+
+// CloneInput configures site_clone.
+type CloneInput struct {
+	Site    string `json:"site" jsonschema:"site to clone"`
+	NewName string `json:"new_name" jsonschema:"name of the new site"`
+	Dir     string `json:"dir,omitempty" jsonschema:"directory for the clone; defaults to a sibling of the source"`
+}
+
+// ExportInput configures site_export.
+type ExportInput struct {
+	Site string `json:"site" jsonschema:"site name, domain, id or directory path"`
+	File string `json:"file,omitempty" jsonschema:"output .zip path; defaults to <name>-<timestamp>.zip in the server's working directory"`
+}
+
+// ImportInput configures site_import.
+type ImportInput struct {
+	Source string `json:"source" jsonschema:"path to a .zip archive or directory containing WordPress files and optionally a .sql dump"`
+	Name   string `json:"name,omitempty" jsonschema:"name for the new site (default derived from the source)"`
+	Dir    string `json:"dir,omitempty" jsonschema:"directory for the new site; defaults to ~/Sites/<name> when name is given"`
+}
+
+// SetInput configures site_set.
+type SetInput struct {
+	Site     string  `json:"site" jsonschema:"site name, domain, id or directory path"`
+	PHP      *string `json:"php,omitempty" jsonschema:"new PHP version, e.g. 8.3"`
+	Domain   *string `json:"domain,omitempty" jsonschema:"new domain; URLs in the database are rewritten"`
+	HTTPS    *bool   `json:"https,omitempty" jsonschema:"enable or disable HTTPS; URLs in the database are rewritten"`
+	Database *string `json:"database,omitempty" jsonschema:"new database engine:version; data is migrated via dump/import"`
+}
+
+func sitesDir(name string) string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, "Sites", name)
+}
+
+func registerSiteTools(s *mcp.Server, a *app.App) {
+	tool(s, "site_list", "List sites", "List all local WordPress sites with status, URL, PHP and database versions.", readOnly,
+		func(ctx context.Context, _ struct{}) (SitesOutput, error) {
+			sites, err := a.List(ctx)
+			return SitesOutput{Sites: sites}, err
+		})
+	tool(s, "site_info", "Site details", "Full details of a site: status, URLs, paths, PHP/WordPress versions, database credentials, log file paths.", readOnly,
+		func(ctx context.Context, in SiteInput) (*app.SiteInfo, error) { return a.Info(ctx, in.Site) })
+	tool(s, "site_create", "Create site", "Create, install and start a new WordPress site (HTTPS, admin user, pretty permalinks). Returns the site, admin credentials and a one-time login URL.", mutating,
+		func(ctx context.Context, in CreateInput) (*app.CreateResult, error) {
+			o := app.CreateOptions{
+				Name: in.Name, Dir: in.Dir, Domain: in.Domain, PHP: in.PHP, Database: in.Database, HTTPS: in.HTTPS,
+				Title: in.Title, AdminUser: in.AdminUser, AdminPassword: in.AdminPassword, AdminEmail: in.AdminEmail,
+				WordPress: in.WordPress, Multisite: in.Multisite,
+			}
+			if o.Dir == "" && o.Name != "" {
+				o.Dir = sitesDir(o.Name)
+			}
+			if in.Blueprint != "" {
+				return a.CreateFromBlueprint(ctx, in.Blueprint, o)
+			}
+			return a.Create(ctx, o)
+		})
+	tool(s, "site_start", "Start site", "Start a site's PHP and database servers (no-op if running).", mutating,
+		func(ctx context.Context, in SiteInput) (*app.Result, error) { return a.Start(ctx, in.Site) })
+	tool(s, "site_stop", "Stop site", "Stop a site's PHP and database servers (no-op if stopped).", mutating,
+		func(ctx context.Context, in SiteInput) (*app.Result, error) { return a.Stop(ctx, in.Site) })
+	tool(s, "site_restart", "Restart site", "Restart a site's PHP and database servers (e.g. after editing conf/php/*.ini).", mutating,
+		func(ctx context.Context, in SiteInput) (*app.Result, error) { return a.Restart(ctx, in.Site) })
+	tool(s, "site_delete", "Delete site", "Stop and delete a site including its files and database. Irreversible: requires confirm=true.", destructive,
+		func(ctx context.Context, in DeleteInput) (*app.DeleteResult, error) {
+			if !in.Confirm {
+				return nil, errs.New(errs.InvalidInput, "refusing to delete %q without confirm=true", in.Site).WithHint("deletion is irreversible; set confirm to true, or keep_files to preserve the directory")
+			}
+			return a.Delete(ctx, in.Site, in.KeepFiles)
+		})
+	tool(s, "site_clone", "Clone site", "Duplicate a site (files and database) under a new name and domain, rewriting URLs.", mutating,
+		func(ctx context.Context, in CloneInput) (*app.CreateResult, error) {
+			return a.CloneSite(ctx, in.Site, app.CreateOptions{Name: in.NewName, Dir: in.Dir})
+		})
+	tool(s, "site_export", "Export site", "Export a site (files + fresh database dump + wpf.json) to a portable .zip.", readOnly,
+		func(ctx context.Context, in ExportInput) (*app.ExportResult, error) {
+			return a.ExportSite(ctx, in.Site, in.File)
+		})
+	tool(s, "site_import", "Import site", "Create a new site from a .zip or directory (a wpf export or any WordPress backup with an optional .sql dump). URLs are rewritten to the new domain.", mutating,
+		func(ctx context.Context, in ImportInput) (*app.CreateResult, error) {
+			dir := in.Dir
+			if dir == "" && in.Name != "" {
+				dir = sitesDir(in.Name)
+			}
+			return a.ImportSite(ctx, app.ImportOptions{Source: in.Source, CreateOptions: app.CreateOptions{Name: in.Name, Dir: dir}})
+		})
+	tool(s, "site_set", "Change site settings", "Change a site's PHP version, domain, HTTPS or database engine. Database URLs and data are migrated automatically.", mutating,
+		func(ctx context.Context, in SetInput) (*app.Result, error) {
+			return a.Set(ctx, in.Site, app.SetOptions{PHP: in.PHP, Domain: in.Domain, HTTPS: in.HTTPS, Database: in.Database})
+		})
+}
