@@ -1,5 +1,5 @@
 {
-  description = "wp-fast: an agent-friendly, LocalWP-style WordPress CLI and MCP server";
+  description = "wpf: fast, agent-friendly local WordPress sites from the command line, with an MCP server";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
@@ -15,6 +15,26 @@
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
     in
     {
+      packages = forAllSystems (pkgs: {
+        default = pkgs.buildGoModule {
+          pname = "wpf";
+          version = self.shortRev or self.dirtyShortRev or "dev";
+          src = ./.;
+          vendorHash = "sha256-9O7IXG0S9Ntb1sjTYSAjJcElQhsAD9h1W4Mb9s96C3s=";
+          subPackages = [ "cmd/wpf" ];
+          env.CGO_ENABLED = "0";
+          ldflags = [
+            "-s"
+            "-w"
+            "-X github.com/anandrajaram21/wp-fast/internal/buildinfo.Version=${
+              self.shortRev or self.dirtyShortRev or "dev"
+            }"
+          ];
+          doCheck = false; # tests need network/ports; run `just check` instead
+          meta.mainProgram = "wpf";
+        };
+      });
+
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
           packages = with pkgs; [
