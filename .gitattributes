@@ -1,0 +1,4 @@
+* text=auto eol=lf
+*.go diff=golang
+flake.lock linguist-generated=true -diff
+go.sum linguist-generated=true -diff

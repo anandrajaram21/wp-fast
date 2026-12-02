@@ -1,0 +1,32 @@
+# Build output
+/bin/
+/dist/
+
+# Nix / direnv
+/.direnv/
+/result
+/result-*
+
+# Go
+*.test
+*.out
+coverage.*
+/vendor/
+
+# Local site data created during development/tests
+/.wpf/
+/tmp/
+
+# Editors / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Local agent settings
+.claude/settings.local.json
