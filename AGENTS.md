@@ -75,7 +75,7 @@ Rules:
 - Commands are idempotent where possible (`start` on a running site succeeds).
 - Commands that need a running site start it (`ensureRunning`).
 - Never print secrets other than the documented local DB credentials (root/root).
-- When adding a command, add the matching MCP tool if it is useful to agents, and update the skill in `internal/app/assets/SKILL.md` and the README.
+- When adding a command, add the matching MCP tool if it is useful to agents, and update the skill in `internal/app/assets/SKILL.md` (then `just sync-skill` to copy it into the Claude Code plugin under `plugin/`) and the README.
 
 ## Conventions
 

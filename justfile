@@ -35,3 +35,7 @@ fmt:
 
 # Everything an agent should run before committing
 check: fmt lint test build
+
+# Copy the embedded agent skill into the Claude Code plugin
+sync-skill:
+    cp internal/app/assets/SKILL.md plugin/skills/wpf/SKILL.md

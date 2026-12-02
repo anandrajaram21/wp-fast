@@ -1,0 +1,5 @@
+{
+  "name": "wpf",
+  "description": "Local WordPress sites for agents: the wpf skill plus the wpf MCP server.",
+  "version": "0.1.0"
+}

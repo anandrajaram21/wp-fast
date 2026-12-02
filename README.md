@@ -128,9 +128,14 @@ Database credentials are `root` / `root`, database `local`, on `127.0.0.1:<port>
 - **Read-only SQL by default.** `wpf db query` runs inside a READ ONLY transaction unless you pass `--write`.
 - **Per-site agent files.** Every new site gets `AGENTS.md`, a `CLAUDE.md` that imports it, a `wpf` skill (`.agents/skills/wpf/SKILL.md`, linked into `.claude/skills/`) and a `.mcp.json`. Refresh them with `wpf agent install`.
 
-### MCP server
+### MCP server and Claude Code plugin
 
 ```sh
+# Claude Code plugin: the wpf skill + MCP server in every project
+claude plugin marketplace add anandrajaram21/wp-fast
+claude plugin install wpf@wpf
+
+# or just the MCP server
 claude mcp add --scope user wpf -- wpf mcp     # or: wpf mcp install
 wpf mcp config                                 # snippets for Codex, Cursor, Claude Desktop, …
 ```

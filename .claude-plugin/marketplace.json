@@ -1,0 +1,13 @@
+{
+  "name": "wpf",
+  "owner": {
+    "name": "wpf"
+  },
+  "plugins": [
+    {
+      "name": "wpf",
+      "source": "./plugin",
+      "description": "Local WordPress sites for agents: the wpf skill plus the wpf MCP server (site lifecycle, WP-CLI, SQL, login links, captured mail, logs)."
+    }
+  ]
+}
