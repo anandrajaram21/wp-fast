@@ -140,6 +140,12 @@ func (s *Supervisor) launch(p *proc) error {
 		if spec.PIDFile != "" {
 			_ = os.Remove(spec.PIDFile)
 		}
+		// Record a requested stop before signalling exit, so Stop's caller observes StateStopped.
+		p.mu.Lock()
+		if p.cmd == cmd && p.stopping {
+			p.state = StateStopped
+		}
+		p.mu.Unlock()
 		close(exited)
 		s.onExit(p, cmd, err)
 	}()
