@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 	"text/tabwriter"
 
 	"github.com/anandrajaram21/wp-fast/internal/errs"
@@ -21,12 +22,14 @@ type Logf func(format string, args ...any)
 // Discard is a Logf that drops everything.
 func Discard(string, ...any) {}
 
-// Printer writes results and diagnostics.
+// Printer writes results and diagnostics. Its methods are safe for concurrent use.
 type Printer struct {
 	JSON  bool
 	Quiet bool
 	Out   io.Writer
 	Err   io.Writer
+
+	mu sync.Mutex
 }
 
 // New returns a printer on stdout/stderr.
@@ -36,6 +39,8 @@ func New(jsonMode, quiet bool) *Printer {
 
 // Result prints v as JSON, or calls human to render it as text.
 func (p *Printer) Result(v any, human func(w io.Writer)) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if p.JSON {
 		return WriteJSON(p.Out, v)
 	}
@@ -50,17 +55,23 @@ func (p *Printer) Progress(format string, args ...any) {
 	if p.Quiet {
 		return
 	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	fmt.Fprintf(p.Err, "• "+format+"\n", args...)
 }
 
 // Warn writes a warning to stderr (always shown).
 func (p *Printer) Warn(format string, args ...any) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	fmt.Fprintf(p.Err, "warning: "+format+"\n", args...)
 }
 
 // Error renders an error.
 func (p *Printer) Error(err error) {
 	e := errs.As(err)
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if p.JSON {
 		_ = WriteJSON(p.Out, map[string]any{"error": e})
 		return

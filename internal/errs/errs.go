@@ -3,6 +3,7 @@
 package errs
 
 import (
+	"context"
 	"errors"
 	"fmt"
 )
@@ -53,6 +54,9 @@ type Error struct {
 
 func (e *Error) Error() string {
 	if e.Err != nil {
+		if e.Message == "" {
+			return e.Err.Error()
+		}
 		return e.Message + ": " + e.Err.Error()
 	}
 	return e.Message
@@ -77,26 +81,47 @@ func Wrap(err error, code Code, format string, args ...any) *Error {
 	return &Error{Code: code, Message: fmt.Sprintf(format, args...), Err: err}
 }
 
-// As extracts a structured error, wrapping unknown errors as Internal.
+// As extracts a structured error, wrapping unknown errors as Internal
+// (or Cancelled when err wraps context.Canceled).
 func As(err error) *Error {
 	if err == nil {
 		return nil
 	}
 	var e *Error
 	if errors.As(err, &e) {
-		if e.Err != nil && e.Message != "" {
-			// Flatten the chain into the message so JSON consumers see the full cause.
-			return &Error{Code: e.Code, Message: e.Error(), Hint: e.Hint}
+		return &Error{
+			Code:    e.Code,
+			Message: err.Error(),
+			Hint:    firstHint(e),
 		}
-		return e
+	}
+	if errors.Is(err, context.Canceled) {
+		return &Error{Code: Cancelled, Message: err.Error()}
 	}
 	return &Error{Code: Internal, Message: err.Error()}
+}
+
+func firstHint(err error) string {
+	for err != nil {
+		var e *Error
+		if !errors.As(err, &e) {
+			return ""
+		}
+		if e.Hint != "" {
+			return e.Hint
+		}
+		err = e.Err
+	}
+	return ""
 }
 
 // Is reports whether err carries the given code.
 func Is(err error, code Code) bool {
 	var e *Error
-	return errors.As(err, &e) && e.Code == code
+	if errors.As(err, &e) {
+		return e.Code == code
+	}
+	return code == Cancelled && errors.Is(err, context.Canceled)
 }
 
 // ExitCode maps an error to a process exit code.
