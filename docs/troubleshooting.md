@@ -48,10 +48,13 @@ To let the non-root `wpfd` daemon bind ports 80 and 443 on Linux, `wpf setup` se
 
 ## MariaDB on macOS
 
-Official managed MariaDB tarballs are only published for `linux/amd64`. On macOS (or Linux `arm64`), install MariaDB locally via Nix or Homebrew and point `wpf` at it with `mariadb:system`:
+Official managed MariaDB tarballs are only published for `linux/amd64`. On macOS (or Linux `arm64`), install MariaDB with your system package manager and point `wpf` at it with `mariadb:system`:
 
 ```sh
-brew install mariadb              # or use Nix devShell
+brew install mariadb              # macOS (Homebrew)
+sudo apt install mariadb-server   # Debian/Ubuntu
+sudo dnf install mariadb-server   # Fedora/RHEL
+nix profile install nixpkgs#mariadb  # Nix
 wpf create shop --db mariadb:system
 ```
 

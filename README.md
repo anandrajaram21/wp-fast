@@ -40,25 +40,31 @@ Log in  admin / password  ·  wpf login shop
 
 ## Install
 
+`wpf` is a single static binary. Install it with Go 1.27+ on any supported platform:
+
 ```sh
-nix profile install github:anandrajaram21/wp-fast
+go install github.com/anandrajaram21/wp-fast/cmd/wpf@latest
 ```
+
+This puts `wpf` in `$(go env GOPATH)/bin` (usually `~/go/bin`); add that directory to your `PATH` if it isn't already.
 
 <details>
-<summary>Other install methods (Go, from source)</summary>
+<summary>Other install methods (Nix, from source)</summary>
 
 ```sh
-# Go
-go install github.com/anandrajaram21/wp-fast/cmd/wpf@latest
+# Nix
+nix profile install github:anandrajaram21/wp-fast
 
-# From source (requires Nix)
-git clone git@github.com:anandrajaram21/wp-fast.git
-cd wp-fast && nix develop -c just build   # → bin/wpf
+# From source (Go 1.27+)
+git clone https://github.com/anandrajaram21/wp-fast.git
+cd wp-fast
+CGO_ENABLED=0 go build -trimpath -o bin/wpf ./cmd/wpf   # → bin/wpf
+sudo install -m 755 bin/wpf /usr/local/bin/wpf          # optional: put it on your PATH
 ```
 
-Supported on **macOS** (Apple Silicon & Intel) and **Linux** (`x86_64` & `arm64`).
-
 </details>
+
+Supported on **macOS** (Apple Silicon & Intel) and **Linux** (`x86_64` & `arm64`). PHP, MySQL/MariaDB, Mailpit and WP-CLI are downloaded on demand; nothing else needs to be installed.
 
 ## Quick start
 
@@ -115,9 +121,13 @@ rm -rf ~/.wpf     # removes cached runtimes and CA (your site folders stay untou
 
 ## Development
 
+The dev toolchain is pinned in `flake.nix`. With Nix:
+
 ```sh
 nix develop       # or `direnv allow`
 just check        # fmt + lint + unit tests + build
 just test-race    # full suite with Go race detector
 just test-integration  # end-to-end test with real PHP, MySQL, and HTTPS
 ```
+
+Without Nix, install [Go](https://go.dev/dl/) 1.27+, [just](https://github.com/casey/just), [golangci-lint](https://golangci-lint.run/), [gotestsum](https://github.com/gotestyourself/gotestsum) and `goimports` (`go install golang.org/x/tools/cmd/goimports@latest`) with your package manager of choice, then run the same `just` recipes. `just fmt` also runs `nixfmt`; skip it with `gofmt -w cmd internal && goimports -w cmd internal` if you don't have it.

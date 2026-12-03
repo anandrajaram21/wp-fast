@@ -12,25 +12,36 @@ Install `wpf`, run the one-time system setup, and create or adopt your first loc
 
 `wpf` ships as a single static binary with zero runtime dependencies (it downloads PHP, MySQL/MariaDB, Mailpit, and WP-CLI on demand into `~/.wpf/runtimes`).
 
-**Nix (recommended):**
-
-```sh
-nix profile install github:anandrajaram21/wp-fast
-```
-
-**Go:**
+**Go (any platform, Go 1.27+):**
 
 ```sh
 go install github.com/anandrajaram21/wp-fast/cmd/wpf@latest
 ```
 
+The binary lands in `$(go env GOPATH)/bin` (usually `~/go/bin`). Make sure that directory is on your `PATH`:
+
+```sh
+export PATH="$PATH:$(go env GOPATH)/bin"   # add to ~/.zshrc, ~/.bashrc, etc.
+```
+
+**Nix:**
+
+```sh
+nix profile install github:anandrajaram21/wp-fast
+```
+
 **From source:**
 
 ```sh
-git clone git@github.com:anandrajaram21/wp-fast.git
+git clone https://github.com/anandrajaram21/wp-fast.git
 cd wp-fast
-nix develop -c just build   # writes ./bin/wpf
+CGO_ENABLED=0 go build -trimpath -o bin/wpf ./cmd/wpf   # writes ./bin/wpf
+sudo install -m 755 bin/wpf /usr/local/bin/wpf          # optional: put it on your PATH
 ```
+
+If you use Nix, `nix develop -c just build` does the same with the pinned toolchain and stamps the version from `git describe`.
+
+Check the install with `wpf version`.
 
 Supported platforms: macOS (`arm64`, `amd64`) and Linux (`amd64`, `arm64`).
 
