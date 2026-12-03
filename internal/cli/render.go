@@ -12,31 +12,35 @@ import (
 )
 
 func renderSite(w io.Writer, s *app.SiteInfo) {
-	status := s.Status
+	st := output.StyleFor(w)
+	status := st.Status(s.Status)
 	if s.Error != "" {
-		status += " (" + s.Error + ")"
+		status += " " + st.Red("("+s.Error+")")
 	}
 	host := s.Database.Host
 	if host == "" {
 		host = "127.0.0.1"
 	}
-	db := fmt.Sprintf("%s %s on %s:%d (user %s, password %s, database %s)", s.Database.Engine, s.Database.Version, host, s.Database.Port, s.Database.User, s.Database.Password, s.Database.Name)
+	db := fmt.Sprintf("%s %s %s %s:%d %s %s (%s/%s)",
+		s.Database.Engine, s.Database.Version,
+		st.Dim("·"), host, s.Database.Port,
+		st.Dim("·"), s.Database.Name, s.Database.User, s.Database.Password)
+
+	output.Header(w, s.Name, status)
 	pairs := [][2]string{
-		{"Name", s.Name},
-		{"Status", status},
-		{"URL", s.URL},
-		{"Admin", s.AdminURL},
+		{"URL", st.URL(s.URL)},
+		{"Admin", st.URL(s.AdminURL)},
 		{"Aliases", strings.Join(s.Aliases, ", ")},
-		{"Path", s.Path},
-		{"Web root", s.WebRoot},
+		{"Path", st.Dim(tildePath(s.Path))},
+		{"Web root", st.Dim(tildePath(s.WebRoot))},
 		{"WordPress", s.WordPress},
 		{"PHP", s.PHP},
 		{"Database", db},
 		{"Multisite", s.Multisite},
-		{"Mail", s.MailURL},
+		{"Mail", st.URL(s.MailURL)},
 	}
 	if len(s.Logs) > 0 {
-		pairs = append(pairs, [2]string{"Logs", tildePath(strings.TrimSuffix(s.Logs["php"], "/php-error.log"))})
+		pairs = append(pairs, [2]string{"Logs", st.Dim(tildePath(strings.TrimSuffix(s.Logs["php"], "/php-error.log")))})
 	}
 	output.KV(w, pairs)
 }
@@ -48,27 +52,54 @@ func renderWarnings(o *output.Printer, warnings []string) {
 }
 
 func renderSummaries(w io.Writer, rows []app.SiteSummary) {
+	st := output.StyleFor(w)
 	if len(rows) == 0 {
-		fmt.Fprintln(w, "No sites yet. Create one with `wpf create <name>`.")
+		fmt.Fprintf(w, "%s Create one with %s.\n", st.Dim("No sites yet."), st.Code("wpf create <name>"))
 		return
 	}
 	table := make([][]string, 0, len(rows))
 	for _, r := range rows {
-		table = append(table, []string{r.Name, r.Status, r.URL, r.PHP, r.DB, tildePath(r.Path)})
+		table = append(table, []string{
+			st.Bold(r.Name),
+			st.Status(r.Status),
+			st.URL(r.URL),
+			r.PHP,
+			r.DB,
+			st.Dim(tildePath(r.Path)),
+		})
 	}
 	output.Table(w, []string{"NAME", "STATUS", "URL", "PHP", "DATABASE", "PATH"}, table)
 }
 
 func renderReport(w io.Writer, r *app.Report) {
+	st := output.StyleFor(w)
+	failed := 0
 	for _, s := range r.Steps {
-		mark := "✓"
+		mark := st.OK()
+		name := st.Bold(s.Name)
+		detail := st.Dim(s.Detail)
 		if !s.OK {
-			mark = "✗"
+			failed++
+			mark = st.Fail()
+			name = st.BoldRed(s.Name)
+			detail = st.Red(s.Detail)
 		}
-		line := fmt.Sprintf("%s %-14s %s", mark, s.Name, s.Detail)
+		pad := ""
+		if n := 14 - len(s.Name); n > 0 {
+			pad = strings.Repeat(" ", n)
+		}
+		line := fmt.Sprintf("%s %s%s %s", mark, name, pad, detail)
 		fmt.Fprintln(w, strings.TrimRight(line, " "))
 		if s.Fix != "" {
-			fmt.Fprintf(w, "  %-14s fix: %s\n", "", s.Fix)
+			fmt.Fprintf(w, "  %s %s %s\n", strings.Repeat(" ", 14), st.Cyan("→ fix:"), s.Fix)
+		}
+	}
+	if len(r.Steps) > 0 && st.Color {
+		fmt.Fprintln(w)
+		if failed == 0 {
+			fmt.Fprintf(w, "%s %s\n", st.OK(), st.Dim(fmt.Sprintf("All %d checks passed.", len(r.Steps))))
+		} else {
+			fmt.Fprintf(w, "%s %s\n", st.Fail(), st.Yellow(fmt.Sprintf("%d of %d check(s) need attention.", failed, len(r.Steps))))
 		}
 	}
 }

@@ -10,6 +10,7 @@ import (
 
 	"github.com/anandrajaram21/wp-fast/internal/app"
 	"github.com/anandrajaram21/wp-fast/internal/errs"
+	"github.com/anandrajaram21/wp-fast/internal/output"
 )
 
 // createFlags are shared by create, init, import and clone.
@@ -53,10 +54,15 @@ func (f *createFlags) options(cmd *cobra.Command) (app.CreateOptions, error) {
 
 func renderCreate(e *env, res *app.CreateResult) error {
 	return e.out.Result(res, func(w io.Writer) {
-		fmt.Fprintf(w, "✓ %s is ready in %.1fs\n\n", res.Site.Name, float64(res.DurationMS)/1000)
+		st := output.StyleFor(w)
+		fmt.Fprintf(w, "%s %s ready %s\n\n", st.OK(), st.Bold(res.Site.Name), st.Dim(fmt.Sprintf("in %.1fs", float64(res.DurationMS)/1000)))
 		renderSite(w, res.Site)
 		if res.Admin != nil {
-			fmt.Fprintf(w, "\nLog in:    %s / %s   or run `wpf login %s`\n", res.Admin.User, res.Admin.Password, res.Site.Name)
+			fmt.Fprintf(w, "\n%s  %s / %s  %s  %s\n",
+				st.Dim("Log in"),
+				st.Bold(res.Admin.User), res.Admin.Password,
+				st.Dim("·"),
+				st.Code("wpf login "+res.Site.Name))
 		}
 	})
 }
@@ -224,7 +230,8 @@ func exportCmd(e *env) *cobra.Command {
 				return err
 			}
 			return e.out.Result(res, func(w io.Writer) {
-				fmt.Fprintf(w, "✓ exported to %s (%.1f MB)\n", res.File, float64(res.Bytes)/1e6)
+				st := output.StyleFor(w)
+				fmt.Fprintf(w, "%s exported to %s %s\n", st.OK(), st.Bold(res.File), st.Dim(fmt.Sprintf("(%.1f MB)", float64(res.Bytes)/1e6)))
 			})
 		},
 	}
@@ -288,11 +295,13 @@ func lifecycleCmd(e *env, use, short string, run func(a *app.App, cmd *cobra.Com
 			}
 			renderWarnings(e.out, res.Warnings)
 			return e.out.Result(res, func(w io.Writer) {
+				st := output.StyleFor(w)
+				ms := st.Dim(fmt.Sprintf("(%dms)", time.Since(started).Milliseconds()))
 				if res.Site.Status == "stopped" {
-					fmt.Fprintf(w, "✓ %s %s (%dms)\n", res.Site.Name, res.Site.Status, time.Since(started).Milliseconds())
+					fmt.Fprintf(w, "%s %s %s %s\n", st.OK(), st.Bold(res.Site.Name), st.Dim(res.Site.Status), ms)
 					return
 				}
-				fmt.Fprintf(w, "✓ %s %s (%dms)  %s\n", res.Site.Name, res.Site.Status, time.Since(started).Milliseconds(), res.Site.URL)
+				fmt.Fprintf(w, "%s %s %s %s  %s\n", st.OK(), st.Bold(res.Site.Name), st.Green(res.Site.Status), ms, st.URL(res.Site.URL))
 			})
 		},
 	}
@@ -368,10 +377,11 @@ func deleteCmd(e *env) *cobra.Command {
 			}
 			renderWarnings(e.out, res.Warnings)
 			return e.out.Result(res, func(w io.Writer) {
+				st := output.StyleFor(w)
 				if res.FilesDeleted {
-					fmt.Fprintf(w, "✓ deleted %s and %s\n", res.Name, tildePath(res.Path))
+					fmt.Fprintf(w, "%s deleted %s %s\n", st.OK(), st.Bold(res.Name), st.Dim("("+tildePath(res.Path)+")"))
 				} else {
-					fmt.Fprintf(w, "✓ unregistered %s (files kept in %s)\n", res.Name, tildePath(res.Path))
+					fmt.Fprintf(w, "%s unregistered %s %s\n", st.OK(), st.Bold(res.Name), st.Dim("(files kept in "+tildePath(res.Path)+")"))
 				}
 			})
 		},
@@ -455,7 +465,10 @@ func blueprintCmd(e *env) *cobra.Command {
 			if err := a.DeleteBlueprint(args[0]); err != nil {
 				return err
 			}
-			return e.out.Result(map[string]any{"deleted": args[0]}, func(w io.Writer) { fmt.Fprintf(w, "✓ deleted blueprint %s\n", args[0]) })
+			return e.out.Result(map[string]any{"deleted": args[0]}, func(w io.Writer) {
+				st := output.StyleFor(w)
+				fmt.Fprintf(w, "%s deleted blueprint %s\n", st.OK(), st.Bold(args[0]))
+			})
 		},
 	}
 	bpDel.Flags().BoolVarP(&bpYes, "yes", "y", false, "don't ask for confirmation")
@@ -474,13 +487,20 @@ func blueprintCmd(e *env) *cobra.Command {
 				return err
 			}
 			return e.out.Result(map[string]any{"blueprints": bps}, func(w io.Writer) {
+				st := output.StyleFor(w)
 				if len(bps) == 0 {
-					fmt.Fprintln(w, "No blueprints. Save one with `wpf blueprint save <site> <name>`.")
+					fmt.Fprintf(w, "%s Save one with %s.\n", st.Dim("No blueprints yet."), st.Code("wpf blueprint save <site> <name>"))
 					return
 				}
+				rows := make([][]string, 0, len(bps))
 				for _, b := range bps {
-					fmt.Fprintf(w, "%-24s %6.1f MB  %s\n", b.Name, float64(b.Bytes)/1e6, b.Created.Local().Format("2006-01-02 15:04"))
+					rows = append(rows, []string{
+						st.Bold(b.Name),
+						fmt.Sprintf("%.1f MB", float64(b.Bytes)/1e6),
+						st.Dim(b.Created.Local().Format("2006-01-02 15:04")),
+					})
 				}
+				output.Table(w, []string{"NAME", "SIZE", "CREATED"}, rows)
 			})
 		},
 	}
@@ -497,7 +517,10 @@ func blueprintCmd(e *env) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return e.out.Result(bp, func(w io.Writer) { fmt.Fprintf(w, "✓ saved blueprint %s\n", bp.Name) })
+			return e.out.Result(bp, func(w io.Writer) {
+				st := output.StyleFor(w)
+				fmt.Fprintf(w, "%s saved blueprint %s\n", st.OK(), st.Bold(bp.Name))
+			})
 		},
 	}, bpList, bpDel)
 	return cmd

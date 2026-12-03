@@ -11,7 +11,6 @@ import (
 	"os"
 	"strings"
 	"sync"
-	"text/tabwriter"
 
 	"github.com/anandrajaram21/wp-fast/internal/errs"
 )
@@ -57,14 +56,26 @@ func (p *Printer) Progress(format string, args ...any) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	fmt.Fprintf(p.Err, "• "+format+"\n", args...)
+	s := StyleFor(p.Err)
+	msg := fmt.Sprintf(format, args...)
+	if s.Color {
+		fmt.Fprintf(p.Err, "%s %s\n", s.Cyan("▸"), s.Dim(msg))
+		return
+	}
+	fmt.Fprintf(p.Err, "• %s\n", msg)
 }
 
 // Warn writes a warning to stderr (always shown).
 func (p *Printer) Warn(format string, args ...any) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	fmt.Fprintf(p.Err, "warning: "+format+"\n", args...)
+	s := StyleFor(p.Err)
+	msg := fmt.Sprintf(format, args...)
+	if s.Color {
+		fmt.Fprintf(p.Err, "%s %s\n", s.BoldYellow("⚠ warning:"), msg)
+		return
+	}
+	fmt.Fprintf(p.Err, "warning: %s\n", msg)
 }
 
 // Error renders an error.
@@ -74,6 +85,14 @@ func (p *Printer) Error(err error) {
 	defer p.mu.Unlock()
 	if p.JSON {
 		_ = WriteJSON(p.Out, map[string]any{"error": e})
+		return
+	}
+	s := StyleFor(p.Err)
+	if s.Color {
+		fmt.Fprintf(p.Err, "%s %s\n", s.BoldRed("✗ error:"), e.Message)
+		if e.Hint != "" {
+			fmt.Fprintf(p.Err, "  %s %s\n", s.Cyan("→ hint:"), e.Hint)
+		}
 		return
 	}
 	fmt.Fprintf(p.Err, "error: %s\n", e.Message)
@@ -90,24 +109,91 @@ func WriteJSON(w io.Writer, v any) error {
 	return enc.Encode(v)
 }
 
-// Table renders rows with aligned columns.
+// Table renders rows with ANSI-aware aligned columns.
 func Table(w io.Writer, header []string, rows [][]string) {
-	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, strings.Join(header, "\t"))
+	s := StyleFor(w)
+	cols := len(header)
 	for _, r := range rows {
-		fmt.Fprintln(tw, strings.Join(r, "\t"))
+		if len(r) > cols {
+			cols = len(r)
+		}
 	}
-	_ = tw.Flush()
+	if cols == 0 {
+		return
+	}
+	widths := make([]int, cols)
+	for i, h := range header {
+		widths[i] = visibleWidth(h)
+	}
+	for _, r := range rows {
+		for i, c := range r {
+			if cw := visibleWidth(c); cw > widths[i] {
+				widths[i] = cw
+			}
+		}
+	}
+
+	writeRow := func(cells []string, styleHeader bool) {
+		var b strings.Builder
+		for i := 0; i < cols; i++ {
+			cell := ""
+			if i < len(cells) {
+				cell = cells[i]
+			}
+			styled := cell
+			if styleHeader {
+				styled = s.Bold(cell)
+			}
+			if i < cols-1 {
+				b.WriteString(padRight(styled, widths[i]))
+				b.WriteString("  ")
+			} else {
+				b.WriteString(styled)
+			}
+		}
+		fmt.Fprintln(w, strings.TrimRight(b.String(), " "))
+	}
+
+	if len(header) > 0 {
+		writeRow(header, true)
+		if s.Color {
+			var sep strings.Builder
+			for i := 0; i < cols; i++ {
+				if i > 0 {
+					sep.WriteString("  ")
+				}
+				sep.WriteString(s.Rule(widths[i]))
+			}
+			fmt.Fprintln(w, sep.String())
+		}
+	}
+	for _, r := range rows {
+		writeRow(r, false)
+	}
 }
 
-// KV renders aligned key/value pairs.
+// KV renders aligned key/value pairs with ANSI-aware column widths.
 func KV(w io.Writer, pairs [][2]string) {
-	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	s := StyleFor(w)
+	width := 0
 	for _, kv := range pairs {
 		if kv[1] == "" {
 			continue
 		}
-		fmt.Fprintf(tw, "%s:\t%s\n", kv[0], kv[1])
+		if kw := visibleWidth(kv[0]); kw > width {
+			width = kw
+		}
 	}
-	_ = tw.Flush()
+	for _, kv := range pairs {
+		if kv[1] == "" {
+			continue
+		}
+		if s.Color {
+			label := padRight(s.Dim(kv[0]), width)
+			fmt.Fprintf(w, "%s  %s\n", label, kv[1])
+		} else {
+			label := padRight(kv[0]+":", width+1)
+			fmt.Fprintf(w, "%s  %s\n", label, kv[1])
+		}
+	}
 }

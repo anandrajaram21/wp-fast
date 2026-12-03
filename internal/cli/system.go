@@ -45,9 +45,10 @@ Your administrator password is requested once for steps 1 and 2.`,
 				return err
 			}
 			if err := e.out.Result(r, func(w io.Writer) {
+				st := output.StyleFor(w)
 				renderReport(w, r)
 				if r.OK {
-					fmt.Fprintln(w, "\nAll set. Create a site with `wpf create <name>`.")
+					fmt.Fprintf(w, "\n%s All set. Create a site with %s.\n", st.OK(), st.Code("wpf create <name>"))
 				}
 			}); err != nil {
 				return err
@@ -149,12 +150,20 @@ func daemonCmd(e *env) *cobra.Command {
 				return err
 			}
 			return e.out.Result(st, func(w io.Writer) {
-				output.KV(w, [][2]string{{"Version", st.Version}, {"PID", fmt.Sprint(st.PID)}, {"Started", st.StartedAt.Local().Format("2006-01-02 15:04:05")}, {"Ports", fmt.Sprintf("http %d, https %d", st.HTTPPort, st.HTTPSPort)}, {"Mailpit", st.Mailpit}})
+				sty := output.StyleFor(w)
+				output.Header(w, "wpfd", sty.Status("running"))
+				output.KV(w, [][2]string{
+					{"Version", st.Version},
+					{"PID", fmt.Sprint(st.PID)},
+					{"Started", sty.Dim(st.StartedAt.Local().Format("2006-01-02 15:04:05"))},
+					{"Ports", fmt.Sprintf("http %d, https %d", st.HTTPPort, st.HTTPSPort)},
+					{"Mailpit", sty.Status(st.Mailpit)},
+				})
 				if len(st.Sites) > 0 {
 					fmt.Fprintln(w)
 					rows := make([][]string, 0, len(st.Sites))
 					for _, s := range st.Sites {
-						rows = append(rows, []string{s.Name, s.State, s.PHP, s.DB})
+						rows = append(rows, []string{sty.Bold(s.Name), sty.Status(s.State), sty.Status(s.PHP), sty.Status(s.DB)})
 					}
 					output.Table(w, []string{"SITE", "STATE", "PHP", "DB"}, rows)
 				}
@@ -174,7 +183,10 @@ func daemonCmd(e *env) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return e.out.Result(st, func(w io.Writer) { fmt.Fprintf(w, "✓ daemon running (pid %d)\n", st.PID) })
+			return e.out.Result(st, func(w io.Writer) {
+				sty := output.StyleFor(w)
+				fmt.Fprintf(w, "%s daemon running %s\n", sty.OK(), sty.Dim(fmt.Sprintf("(pid %d)", st.PID)))
+			})
 		},
 	}
 	stop := &cobra.Command{
@@ -191,11 +203,12 @@ func daemonCmd(e *env) *cobra.Command {
 				return err
 			}
 			return e.out.Result(map[string]bool{"stopped": true, "was_running": wasRunning}, func(w io.Writer) {
+				sty := output.StyleFor(w)
 				if !wasRunning {
-					fmt.Fprintln(w, "daemon is not running")
+					fmt.Fprintln(w, sty.Dim("daemon is not running"))
 					return
 				}
-				fmt.Fprintln(w, "✓ daemon stopped")
+				fmt.Fprintf(w, "%s daemon stopped\n", sty.OK())
 			})
 		},
 	}
@@ -212,7 +225,10 @@ func daemonCmd(e *env) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return e.out.Result(st, func(w io.Writer) { fmt.Fprintf(w, "✓ daemon restarted (pid %d)\n", st.PID) })
+			return e.out.Result(st, func(w io.Writer) {
+				sty := output.StyleFor(w)
+				fmt.Fprintf(w, "%s daemon restarted %s\n", sty.OK(), sty.Dim(fmt.Sprintf("(pid %d)", st.PID)))
+			})
 		},
 	}
 	var off bool
@@ -229,13 +245,19 @@ func daemonCmd(e *env) *cobra.Command {
 				if err := a.RemoveAutostart(cmd.Context()); err != nil {
 					return err
 				}
-				return e.out.Result(map[string]bool{"autostart": false}, func(w io.Writer) { fmt.Fprintln(w, "✓ autostart disabled") })
+				return e.out.Result(map[string]bool{"autostart": false}, func(w io.Writer) {
+					sty := output.StyleFor(w)
+					fmt.Fprintf(w, "%s autostart disabled\n", sty.OK())
+				})
 			}
 			path, err := a.InstallAutostart(cmd.Context())
 			if err != nil {
 				return err
 			}
-			return e.out.Result(map[string]any{"autostart": true, "file": path}, func(w io.Writer) { fmt.Fprintf(w, "✓ autostart enabled (%s)\n", path) })
+			return e.out.Result(map[string]any{"autostart": true, "file": path}, func(w io.Writer) {
+				sty := output.StyleFor(w)
+				fmt.Fprintf(w, "%s autostart enabled %s\n", sty.OK(), sty.Dim("("+tildePath(path)+")"))
+			})
 		},
 	}
 	autostart.Flags().BoolVar(&off, "off", false, "disable autostart")
@@ -269,9 +291,11 @@ func configCmd(e *env) *cobra.Command {
 				return e.out.Result(map[string]any{args[0]: v}, func(w io.Writer) { fmt.Fprintln(w, v) })
 			}
 			return e.out.Result(m, func(w io.Writer) {
+				pairs := make([][2]string, 0, len(a.ConfigKeys()))
 				for _, k := range a.ConfigKeys() {
-					fmt.Fprintf(w, "%-18s %v\n", k, m[k])
+					pairs = append(pairs, [2]string{k, fmt.Sprint(m[k])})
 				}
+				output.KV(w, pairs)
 			})
 		},
 	}
@@ -289,7 +313,10 @@ func configCmd(e *env) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return e.out.Result(m, func(w io.Writer) { fmt.Fprintf(w, "✓ %s = %v\n", args[0], m[args[0]]) })
+			return e.out.Result(m, func(w io.Writer) {
+				sty := output.StyleFor(w)
+				fmt.Fprintf(w, "%s %s = %v\n", sty.OK(), sty.Bold(args[0]), m[args[0]])
+			})
 		},
 	}
 	cmd.AddCommand(get, set)
@@ -316,12 +343,13 @@ func runtimeCmd(e *env) *cobra.Command {
 				return err
 			}
 			return e.out.Result(res, func(w io.Writer) {
+				sty := output.StyleFor(w)
 				if len(res.Installed) == 0 {
-					fmt.Fprintln(w, "No managed runtimes downloaded yet.")
+					fmt.Fprintln(w, sty.Dim("No managed runtimes downloaded yet."))
 				} else {
 					rows := make([][]string, 0, len(res.Installed))
 					for _, i := range res.Installed {
-						rows = append(rows, []string{string(i.Kind), i.Version, tildePath(i.Path)})
+						rows = append(rows, []string{sty.Bold(string(i.Kind)), i.Version, sty.Dim(tildePath(i.Path))})
 					}
 					output.Table(w, []string{"KIND", "VERSION", "PATH"}, rows)
 				}
@@ -331,9 +359,11 @@ func runtimeCmd(e *env) *cobra.Command {
 					keys = append(keys, k)
 				}
 				sort.Strings(keys)
+				pairs := make([][2]string, 0, len(keys))
 				for _, k := range keys {
-					fmt.Fprintf(w, "available %-8s %s\n", k, strings.Join(res.Available[k], ", "))
+					pairs = append(pairs, [2]string{"available " + k, strings.Join(res.Available[k], ", ")})
 				}
+				output.KV(w, pairs)
 			})
 		},
 	}
@@ -355,7 +385,10 @@ func runtimeCmd(e *env) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return e.out.Result(res, func(w io.Writer) { fmt.Fprintf(w, "✓ %s installed\n", args[0]) })
+			return e.out.Result(res, func(w io.Writer) {
+				sty := output.StyleFor(w)
+				fmt.Fprintf(w, "%s %s installed\n", sty.OK(), sty.Bold(args[0]))
+			})
 		},
 	}
 	var rmYes bool
@@ -375,7 +408,10 @@ func runtimeCmd(e *env) *cobra.Command {
 			if err := a.RuntimeRemove(cmd.Context(), args[0], args[1]); err != nil {
 				return err
 			}
-			return e.out.Result(map[string]string{"removed": args[0] + " " + args[1]}, func(w io.Writer) { fmt.Fprintf(w, "✓ removed %s %s\n", args[0], args[1]) })
+			return e.out.Result(map[string]string{"removed": args[0] + " " + args[1]}, func(w io.Writer) {
+				sty := output.StyleFor(w)
+				fmt.Fprintf(w, "%s removed %s %s\n", sty.OK(), sty.Bold(args[0]), args[1])
+			})
 		},
 	}
 	remove.Flags().BoolVarP(&rmYes, "yes", "y", false, "don't ask for confirmation")
@@ -403,11 +439,12 @@ func agentCmd(e *env) *cobra.Command {
 				return err
 			}
 			return e.out.Result(res, func(w io.Writer) {
+				sty := output.StyleFor(w)
 				for _, f := range res.Written {
-					fmt.Fprintf(w, "✓ wrote %s\n", f)
+					fmt.Fprintf(w, "%s wrote %s\n", sty.OK(), sty.Bold(f))
 				}
 				for _, f := range res.Skipped {
-					fmt.Fprintf(w, "- kept existing %s\n", f)
+					fmt.Fprintf(w, "%s kept existing %s\n", sty.Dim("•"), sty.Dim(f))
 				}
 			})
 		},
@@ -564,9 +601,10 @@ Other clients:                  wpf mcp config`,
 			exe := selfPath()
 			snippet := map[string]any{"mcpServers": map[string]any{"wpf": map[string]any{"command": exe, "args": []string{"mcp"}}}}
 			return e.out.Result(snippet, func(w io.Writer) {
-				fmt.Fprintf(w, "Claude Code:\n  claude mcp add --scope user wpf -- %s mcp\n\n", exe)
-				fmt.Fprintf(w, "Codex (~/.codex/config.toml):\n  [mcp_servers.wpf]\n  command = %q\n  args = [\"mcp\"]\n\n", exe)
-				fmt.Fprintln(w, "Cursor (~/.cursor/mcp.json), Claude Desktop and others:")
+				sty := output.StyleFor(w)
+				fmt.Fprintf(w, "%s\n  %s\n\n", sty.Bold("Claude Code:"), sty.Cyan("claude mcp add --scope user wpf -- "+exe+" mcp"))
+				fmt.Fprintf(w, "%s\n  [mcp_servers.wpf]\n  command = %q\n  args = [\"mcp\"]\n\n", sty.Bold("Codex (~/.codex/config.toml):"), exe)
+				fmt.Fprintln(w, sty.Bold("Cursor (~/.cursor/mcp.json), Claude Desktop and others:"))
 				_ = output.WriteJSON(w, snippet)
 			})
 		},
@@ -585,7 +623,8 @@ Other clients:                  wpf mcp config`,
 				return err
 			}
 			return e.out.Result(map[string]any{"installed": true, "detail": detail}, func(w io.Writer) {
-				fmt.Fprintln(w, "✓ wpf MCP server registered with Claude Code")
+				sty := output.StyleFor(w)
+				fmt.Fprintf(w, "%s wpf MCP server registered with Claude Code\n", sty.OK())
 			})
 		},
 	}

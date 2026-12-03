@@ -67,3 +67,74 @@ func TestPrinterQuietAndConcurrency(t *testing.T) {
 		t.Fatalf("expected 40 lines, got %d", len(lines))
 	}
 }
+
+func TestStyleDisabledOnNonTTYAndNoColor(t *testing.T) {
+	t.Setenv("FORCE_COLOR", "")
+	t.Setenv("CLICOLOR_FORCE", "")
+	t.Setenv("CLICOLOR", "")
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("TERM", "xterm-256color")
+
+	var buf bytes.Buffer
+	if ColorEnabled(&buf) {
+		t.Fatal("bytes.Buffer should not enable color by default")
+	}
+
+	t.Setenv("FORCE_COLOR", "1")
+	if !ColorEnabled(&buf) {
+		t.Fatal("FORCE_COLOR=1 should enable color")
+	}
+
+	t.Setenv("NO_COLOR", "1")
+	if ColorEnabled(&buf) {
+		t.Fatal("NO_COLOR=1 must override FORCE_COLOR")
+	}
+}
+
+func TestTableANSIAlignmentAndPlainMode(t *testing.T) {
+	t.Setenv("CLICOLOR", "")
+	t.Setenv("TERM", "xterm-256color")
+	t.Setenv("NO_COLOR", "1")
+	var plain bytes.Buffer
+	Table(&plain, []string{"NAME", "STATUS", "URL"}, [][]string{
+		{"shop", "running", "https://shop.local"},
+		{"blog", "stopped", "https://blog.local"},
+	})
+	if strings.Contains(plain.String(), "\x1b[") {
+		t.Fatalf("plain table must not contain ANSI escapes: %q", plain.String())
+	}
+	if !strings.Contains(plain.String(), "NAME  STATUS   URL\n") {
+		t.Fatalf("unexpected plain table:\n%s", plain.String())
+	}
+
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("FORCE_COLOR", "1")
+	var styled bytes.Buffer
+	st := StyleFor(&styled)
+	Table(&styled, []string{"NAME", "STATUS", "URL"}, [][]string{
+		{st.Bold("shop"), st.Status("running"), st.URL("https://shop.local")},
+		{st.Bold("blog"), st.Status("stopped"), st.URL("https://blog.local")},
+	})
+	lines := strings.Split(strings.TrimRight(styled.String(), "\n"), "\n")
+	if len(lines) != 4 { // header + rule + 2 rows
+		t.Fatalf("expected 4 lines (with header rule), got %d:\n%s", len(lines), styled.String())
+	}
+	// Every row should align to the same visible width.
+	w2 := visibleWidth(lines[2])
+	w3 := visibleWidth(lines[3])
+	if w2 != w3 {
+		t.Fatalf("styled rows misaligned: row1 width=%d, row2 width=%d\n%s", w2, w3, styled.String())
+	}
+}
+
+func TestKVPlainAndStyled(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	var plain bytes.Buffer
+	KV(&plain, [][2]string{{"Name", "shop"}, {"Empty", ""}, {"URL", "https://shop.local"}})
+	if strings.Contains(plain.String(), "\x1b[") {
+		t.Fatalf("plain KV must not contain ANSI escapes: %q", plain.String())
+	}
+	if strings.Contains(plain.String(), "Empty") {
+		t.Fatalf("empty value should be skipped: %q", plain.String())
+	}
+}

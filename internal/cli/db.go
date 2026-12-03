@@ -33,26 +33,27 @@ func truncateRunes(s string, max int) string {
 }
 
 func renderRows(w io.Writer, r *db.Result) {
+	st := output.StyleFor(w)
 	if r.Columns == nil {
-		fmt.Fprintf(w, "%d row(s) affected\n", r.RowsAffected)
+		fmt.Fprintf(w, "%s %d row(s) affected\n", st.OK(), r.RowsAffected)
 		return
 	}
 	rows := make([][]string, 0, len(r.Rows))
 	for _, row := range r.Rows {
 		line := make([]string, len(r.Columns))
 		for i, c := range r.Columns {
-			v := fmt.Sprint(row[c])
 			if row[c] == nil {
-				v = "NULL"
+				line[i] = st.Dim("NULL")
+				continue
 			}
-			v = strings.ReplaceAll(v, "\n", "\\n")
+			v := strings.ReplaceAll(fmt.Sprint(row[c]), "\n", "\\n")
 			line[i] = truncateRunes(v, 80)
 		}
 		rows = append(rows, line)
 	}
 	output.Table(w, r.Columns, rows)
 	if r.Truncated {
-		fmt.Fprintf(w, "(showing first %d rows; use --limit)\n", r.RowCount)
+		fmt.Fprintf(w, "%s\n", st.Dim(fmt.Sprintf("(showing first %d rows; use --limit)", r.RowCount)))
 	}
 }
 
@@ -164,7 +165,10 @@ func dbExportCmd(e *env) *cobra.Command {
 			if file == "-" {
 				return nil
 			}
-			return e.out.Result(res, func(w io.Writer) { fmt.Fprintf(w, "✓ exported %s (%.1f MB)\n", res.File, float64(res.Bytes)/1e6) })
+			return e.out.Result(res, func(w io.Writer) {
+				st := output.StyleFor(w)
+				fmt.Fprintf(w, "%s exported %s %s\n", st.OK(), st.Bold(res.File), st.Dim(fmt.Sprintf("(%.1f MB)", float64(res.Bytes)/1e6)))
+			})
 		},
 	}
 }
@@ -185,7 +189,10 @@ func dbImportCmd(e *env) *cobra.Command {
 				return err
 			}
 			renderWarnings(e.out, res.Warnings)
-			return e.out.Result(res, func(w io.Writer) { fmt.Fprintf(w, "✓ imported into %s\n", res.Site.Name) })
+			return e.out.Result(res, func(w io.Writer) {
+				st := output.StyleFor(w)
+				fmt.Fprintf(w, "%s imported into %s\n", st.OK(), st.Bold(res.Site.Name))
+			})
 		},
 	}
 	cmd.Flags().BoolVar(&noRewrite, "no-rewrite", false, "don't replace the dump's site URL with this site's URL")
@@ -208,11 +215,12 @@ func dbSearchReplaceCmd(e *env) *cobra.Command {
 				return err
 			}
 			return e.out.Result(res, func(w io.Writer) {
+				st := output.StyleFor(w)
 				verb := "replaced"
 				if dry {
 					verb = "would replace"
 				}
-				fmt.Fprintf(w, "✓ %s %d occurrence(s)\n", verb, res.Replacements)
+				fmt.Fprintf(w, "%s %s %d occurrence(s)\n", st.OK(), verb, res.Replacements)
 			})
 		},
 	}

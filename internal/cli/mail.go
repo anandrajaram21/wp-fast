@@ -67,8 +67,9 @@ func mailCmd(e *env) *cobra.Command {
 				return err
 			}
 			return e.out.Result(map[string]any{"messages": msgs}, func(w io.Writer) {
+				st := output.StyleFor(w)
 				if len(msgs) == 0 {
-					fmt.Fprintln(w, "No mail.")
+					fmt.Fprintln(w, st.Dim("No captured mail."))
 					return
 				}
 				rows := make([][]string, 0, len(msgs))
@@ -77,7 +78,12 @@ func mailCmd(e *env) *cobra.Command {
 					if len(m.To) > 0 {
 						to = m.To[0]
 					}
-					rows = append(rows, []string{m.ID, m.Date.Local().Format("Jan 02 15:04"), to, m.Subject})
+					rows = append(rows, []string{
+						st.Dim(m.ID),
+						st.Dim(m.Date.Local().Format("Jan 02 15:04")),
+						to,
+						st.Bold(m.Subject),
+					})
 				}
 				output.Table(w, []string{"ID", "DATE", "TO", "SUBJECT"}, rows)
 			})
@@ -112,17 +118,22 @@ func mailCmd(e *env) *cobra.Command {
 				return err
 			}
 			return e.out.Result(m, func(w io.Writer) {
+				st := output.StyleFor(w)
 				output.KV(w, [][2]string{
 					{"From", m.From},
 					{"To", strings.Join(m.To, ", ")},
-					{"Date", m.Date.Local().Format("2006-01-02 15:04:05 MST")},
-					{"Subject", m.Subject},
+					{"Date", st.Dim(m.Date.Local().Format("2006-01-02 15:04:05 MST"))},
+					{"Subject", st.Bold(m.Subject)},
 				})
-				fmt.Fprintln(w)
+				if st.Color {
+					fmt.Fprintln(w, st.Rule(48))
+				} else {
+					fmt.Fprintln(w)
+				}
 				if strings.TrimSpace(m.Text) != "" {
 					fmt.Fprintln(w, m.Text)
 				} else if m.HTML != "" {
-					fmt.Fprintln(w, "(HTML-only email; use --json to read the HTML body)")
+					fmt.Fprintln(w, st.Dim("(HTML-only email; use --json to read the HTML body)"))
 				}
 			})
 		},
@@ -146,7 +157,10 @@ func mailCmd(e *env) *cobra.Command {
 			if err := a.MailClear(cmd.Context(), siteQuery); err != nil {
 				return err
 			}
-			return e.out.Result(map[string]bool{"cleared": true}, func(w io.Writer) { fmt.Fprintln(w, "✓ cleared") })
+			return e.out.Result(map[string]bool{"cleared": true}, func(w io.Writer) {
+				st := output.StyleFor(w)
+				fmt.Fprintf(w, "%s cleared\n", st.OK())
+			})
 		},
 	}
 	clear.Flags().BoolVar(&clearAll, "all", false, "delete mail from every site")

@@ -186,5 +186,6 @@ Get started:
 		startCmd(e), stopCmd(e), restartCmd(e), deleteCmd(e), setCmd(e), blueprintCmd(e))
 	add("work", openCmd(e), loginCmd(e), wpCmd(e), evalCmd(e), dbCmd(e), mailCmd(e), logsCmd(e), envCmd(e), shellCmd(e))
 	add("system", setupCmd(e), doctorCmd(e), daemonCmd(e), configCmd(e), runtimeCmd(e), mcpCmd(e), agentCmd(e), schemaCmd(e), uninstallCmd(e), versionCmd(e))
+	installHelp(root)
 	return root
 }
