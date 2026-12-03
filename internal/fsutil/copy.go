@@ -24,6 +24,7 @@ func CopyTree(src, dst string) error {
 }
 
 // CopyTreeInto copies the contents of src into the existing directory dst, merging.
+// Existing files are replaced; existing directories and symlinked directories are kept.
 func CopyTreeInto(src, dst string) error {
 	entries, err := os.ReadDir(src)
 	if err != nil {
@@ -35,18 +36,23 @@ func CopyTreeInto(src, dst string) error {
 	for _, e := range entries {
 		s, d := filepath.Join(src, e.Name()), filepath.Join(dst, e.Name())
 		if info, err := os.Lstat(d); err == nil {
-			if e.IsDir() && info.IsDir() {
+			switch {
+			case e.IsDir() && info.IsDir():
 				if err := CopyTreeInto(s, d); err != nil {
 					return err
 				}
 				continue
-			}
-			if info.IsDir() {
-				if err := os.RemoveAll(d); err != nil {
+			case e.IsDir() && info.Mode()&os.ModeSymlink != 0:
+				// A symlinked directory (e.g. wp-content linked from a separate checkout)
+				// is the user's: keep it rather than replace it or write through it.
+				continue
+			case info.IsDir():
+				// Never delete a user's directory to make room for a file.
+				return fmt.Errorf("copy %s: %s is a directory; move it aside and retry", s, d)
+			default:
+				if err := os.Remove(d); err != nil {
 					return err
 				}
-			} else if err := os.Remove(d); err != nil {
-				return err
 			}
 		}
 		if err := CopyTree(s, d); err != nil {
