@@ -111,8 +111,14 @@ func (a *App) Info(ctx context.Context, query string) (*SiteInfo, error) {
 func (a *App) info(ctx context.Context, s *site.Site) *SiteInfo {
 	l := a.Layout(s)
 	status, siteErr := statusOf(a.statuses(ctx), s.ID)
-	phpVersion, _ := runtime.ResolveVersion(runtime.KindPHP, s.Manifest.PHP)
-	dbVersion, _ := runtime.ResolveVersion(runtime.Kind(s.Manifest.Database.Engine), s.Manifest.Database.Version)
+	phpVersion, err := runtime.ResolveVersion(runtime.KindPHP, s.Manifest.PHP)
+	if err != nil || phpVersion == "" {
+		phpVersion = s.Manifest.PHP
+	}
+	dbVersion, err := runtime.ResolveVersion(runtime.Kind(s.Manifest.Database.Engine), s.Manifest.Database.Version)
+	if err != nil || dbVersion == "" {
+		dbVersion = s.Manifest.Database.Version
+	}
 	return &SiteInfo{
 		ID:        s.ID,
 		Name:      s.Name,

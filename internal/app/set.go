@@ -4,11 +4,13 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/anandrajaram21/wp-fast/internal/daemon"
 	"github.com/anandrajaram21/wp-fast/internal/errs"
 	"github.com/anandrajaram21/wp-fast/internal/site"
+	"github.com/anandrajaram21/wp-fast/internal/wp"
 )
 
 // SetOptions changes site settings. Nil fields are left unchanged.
@@ -22,6 +24,9 @@ type SetOptions struct {
 
 // Set changes a site's PHP version, domain, HTTPS or database engine, migrating data and URLs.
 func (a *App) Set(ctx context.Context, query string, o SetOptions) (*Result, error) {
+	if o.PHP == nil && o.Domain == nil && o.HTTPS == nil && o.Database == nil && o.Aliases == nil {
+		return nil, errs.New(errs.Usage, "nothing to change").WithHint("pass one or more of --php, --domain, --https, --db, --aliases")
+	}
 	s, err := a.Site(query)
 	if err != nil {
 		return nil, err
@@ -38,7 +43,7 @@ func (a *App) Set(ctx context.Context, query string, o SetOptions) (*Result, err
 		m.HTTPS = *o.HTTPS
 	}
 	if o.Aliases != nil {
-		m.Aliases = *o.Aliases
+		m.Aliases = slices.Clone(*o.Aliases)
 	}
 	dbChanged := false
 	if o.Database != nil {
@@ -55,8 +60,25 @@ func (a *App) Set(ctx context.Context, query string, o SetOptions) (*Result, err
 	if err := validateVersions(&m); err != nil {
 		return nil, err
 	}
+	// Idempotent no-op: avoid stopping/restarting when nothing actually changed.
+	if old.PHP == m.PHP && old.Domain == m.Domain && old.HTTPS == m.HTTPS && old.Database == m.Database && slices.Equal(old.Aliases, m.Aliases) {
+		return &Result{Site: a.info(ctx, s)}, nil
+	}
+	// Pre-flight domain conflict check before stopping the site or moving database files aside.
+	if old.Domain != m.Domain {
+		entries, err := a.Registry.List()
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range entries {
+			if e.ID != s.ID && e.Domain == m.Domain {
+				return nil, errs.New(errs.Conflict, "domain %s is already used by site %q", m.Domain, e.Name).WithHint("pick another domain with --domain")
+			}
+		}
+	}
 	// Ensure the new runtimes are available before touching anything.
-	if _, err := a.prepare(ctx, &m); err != nil {
+	nextPrepared, err := a.prepare(ctx, &m)
+	if err != nil {
 		return nil, err
 	}
 
@@ -67,18 +89,19 @@ func (a *App) Set(ctx context.Context, query string, o SetOptions) (*Result, err
 	urlChanged := old.Domain != m.Domain || old.HTTPS != m.HTTPS
 	oldURL := a.URLs.Home(s)
 
-	var dump string
+	var dump, backup string
+	stamp := time.Now().UTC().Format("20060102-150405.000000000")
 	if dbChanged {
 		a.Logf("exporting database for engine migration")
 		if err := a.ensureRunning(ctx, s); err != nil {
 			return nil, err
 		}
-		p, err := a.prepare(ctx, s.Manifest)
+		oldPrepared, err := a.prepare(ctx, s.Manifest)
 		if err != nil {
 			return nil, err
 		}
-		dump = filepath.Join(s.SQLDir(), "pre-migration-"+time.Now().Format("20060102-150405")+".sql")
-		if _, err := a.dump(ctx, s, p, dump, nil); err != nil {
+		dump = filepath.Join(s.SQLDir(), "pre-migration-"+stamp+".sql")
+		if _, err := a.dump(ctx, s, oldPrepared, dump, nil); err != nil {
 			return nil, err
 		}
 	}
@@ -88,21 +111,39 @@ func (a *App) Set(ctx context.Context, query string, o SetOptions) (*Result, err
 		}
 	}
 	if dbChanged {
-		backup := s.DataDir() + ".bak-" + time.Now().Format("20060102-150405")
+		backup = s.DataDir() + ".bak-" + stamp
 		if err := os.Rename(s.DataDir(), backup); err != nil {
 			return nil, errs.Wrap(err, errs.Internal, "move old database files aside")
 		}
 		a.Logf("previous database files kept at %s", backup)
 	}
 
+	rollback := func(cause error) (*Result, error) {
+		_, _ = a.Daemon.StopSite(context.Background(), s.ID)
+		_ = site.WriteManifest(s.Path, &old)
+		s.Manifest = &old
+		if old.Domain != m.Domain {
+			s.Domain = old.Domain
+			_ = a.Registry.Put(context.Background(), s.Entry)
+		}
+		if backup != "" {
+			_ = os.RemoveAll(s.DataDir())
+			if rerr := os.Rename(backup, s.DataDir()); rerr != nil {
+				return nil, errs.As(cause).WithHint("rollback failed; backup database files are at %s and SQL dump at %s", backup, dump)
+			}
+		}
+		a.reloadDaemon(context.Background())
+		return nil, cause
+	}
+
 	if err := site.WriteManifest(s.Path, &m); err != nil {
-		return nil, err
+		return rollback(err)
 	}
 	s.Manifest = &m
-	if old.Domain != m.Domain || old.Name != m.Name {
+	if old.Domain != m.Domain {
 		s.Domain = m.Domain
 		if err := a.Registry.Put(ctx, s.Entry); err != nil {
-			return nil, err
+			return rollback(err)
 		}
 	}
 	a.reloadDaemon(ctx)
@@ -113,31 +154,37 @@ func (a *App) Set(ctx context.Context, query string, o SetOptions) (*Result, err
 		w, err := a.startSite(ctx, s)
 		res.Warnings = append(res.Warnings, w...)
 		if err != nil {
-			return nil, err
+			return rollback(err)
 		}
 	} else if w := a.syncHosts(ctx); w != "" {
 		res.Warnings = append(res.Warnings, w)
 	}
 	if dbChanged {
-		p, err := a.prepare(ctx, &m)
-		if err != nil {
-			return nil, err
-		}
-		if err := a.importSQL(ctx, s, p, dump); err != nil {
-			return nil, err
+		if err := a.importSQL(ctx, s, nextPrepared, dump, nil); err != nil {
+			return rollback(errs.As(err).WithHint("database migration failed; SQL dump kept at %s", dump))
 		}
 	}
 	if urlChanged {
-		cli, err := a.wpCLI(ctx, s, nil)
+		if s.Manifest.Multisite != "" && old.Domain != m.Domain {
+			if cfgPath := wp.ConfigPath(s.WebRoot()); cfgPath != "" {
+				if err := wp.UpdateMultisiteDomain(cfgPath, m.Domain); err != nil {
+					res.Warnings = append(res.Warnings, "update multisite domain: "+err.Error())
+				}
+			}
+		}
+		cli, err := a.wpCLI(ctx, s, nextPrepared)
 		if err != nil {
 			return nil, err
 		}
 		if _, err := a.searchReplace(ctx, cli, s, oldURL, a.URLs.Home(s)); err != nil {
 			res.Warnings = append(res.Warnings, "URL rewrite failed: "+err.Error())
 		}
+		a.refreshManagedAgentsMD(s, oldURL)
 	}
 	if needsRun && !wasRunning {
-		_, _ = a.Daemon.StopSite(ctx, s.ID)
+		if _, err := a.Daemon.StopSite(ctx, s.ID); err != nil {
+			res.Warnings = append(res.Warnings, "stop: "+err.Error())
+		}
 	}
 	res.Site = a.info(ctx, s)
 	return res, nil

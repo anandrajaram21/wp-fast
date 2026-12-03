@@ -2,7 +2,7 @@ package app
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -54,12 +54,18 @@ type CreateResult struct {
 	DurationMS int64        `json:"duration_ms"`
 }
 
-var reservedNames = map[string]bool{"mailpit": true, "wpf": true}
+func isReservedName(name string) bool {
+	switch name {
+	case "mailpit", "wpf":
+		return true
+	}
+	return false
+}
 
 // Create makes a new site: directory layout, WordPress core, database, install, and start.
 func (a *App) Create(ctx context.Context, o CreateOptions) (*CreateResult, error) {
 	started := time.Now()
-	dir, m, err := a.planSite(o)
+	dir, m, sqlPath, err := a.planSite(o)
 	if err != nil {
 		return nil, err
 	}
@@ -76,7 +82,7 @@ func (a *App) Create(ctx context.Context, o CreateOptions) (*CreateResult, error
 	}
 	if err := os.Mkdir(dir, 0o755); err == nil {
 		createdDir = true
-	} else if !os.IsExist(err) {
+	} else if !errors.Is(err, os.ErrExist) {
 		return nil, err
 	}
 	entry, layoutErr := a.layoutSite(ctx, dir, m, o)
@@ -88,11 +94,15 @@ func (a *App) Create(ctx context.Context, o CreateOptions) (*CreateResult, error
 	}
 	s, err := site.Load(entry)
 	if err != nil {
+		_ = a.Registry.Remove(context.Background(), entry.ID)
+		if createdDir {
+			_ = os.RemoveAll(dir)
+		}
 		return nil, err
 	}
 	res := &CreateResult{}
 	fail := func(err error) (*CreateResult, error) {
-		// Leave files for inspection, but don't leave a half-registered site behind.
+		// Roll back registration and clean up newly created directories on failure.
 		_, _ = a.Daemon.StopSite(context.Background(), s.ID)
 		_ = a.Registry.Remove(context.Background(), s.ID)
 		a.reloadDaemon(context.Background())
@@ -112,16 +122,26 @@ func (a *App) Create(ctx context.Context, o CreateOptions) (*CreateResult, error
 		return fail(err)
 	}
 
-	if o.SQL != "" {
-		a.Logf("importing %s", o.SQL)
-		if err := a.importSQL(ctx, s, p, o.SQL); err != nil {
+	if sqlPath != "" {
+		a.Logf("importing %s", sqlPath)
+		if err := a.importSQL(ctx, s, p, sqlPath, nil); err != nil {
 			return fail(err)
 		}
 		if w := a.rewriteURLsAfterImport(ctx, s, cli); w != "" {
 			res.Warnings = append(res.Warnings, w)
 		}
+		if s.Manifest.Multisite != "" {
+			if cfgPath := wp.ConfigPath(s.WebRoot()); cfgPath != "" {
+				if err := wp.UpdateMultisiteDomain(cfgPath, s.Manifest.Domain); err != nil {
+					res.Warnings = append(res.Warnings, "update multisite domain: "+err.Error())
+				}
+			}
+		}
 	} else if wp.IsInstalled(s.WebRoot()) {
 		if _, err := cli.Run(ctx, "core", "is-installed"); err != nil {
+			if ctx.Err() != nil {
+				return fail(ctx.Err())
+			}
 			creds := a.credentials(o)
 			if err := a.installWordPress(ctx, s, cli, o, creds); err != nil {
 				return fail(err)
@@ -135,8 +155,10 @@ func (a *App) Create(ctx context.Context, o CreateOptions) (*CreateResult, error
 		}
 	}
 	if res.Admin != nil {
-		if link, err := a.loginLink(s, "", ""); err == nil {
+		if link, _, err := a.loginLink(s, "", ""); err == nil {
 			res.LoginURL = link
+		} else {
+			res.Warnings = append(res.Warnings, "login link: "+err.Error())
 		}
 	}
 	if o.NoStart {
@@ -149,25 +171,29 @@ func (a *App) Create(ctx context.Context, o CreateOptions) (*CreateResult, error
 	return res, nil
 }
 
-// planSite validates options and computes the target directory and manifest.
-func (a *App) planSite(o CreateOptions) (string, *site.Manifest, error) {
+// planSite validates options and computes the target directory, manifest, and resolved SQL path.
+func (a *App) planSite(o CreateOptions) (string, *site.Manifest, string, error) {
 	dir := o.Dir
 	if dir == "" {
 		if o.Name == "" {
-			return "", nil, errs.New(errs.Usage, "a site name or directory is required").WithHint("e.g. `wpf create mysite` or `wpf init` inside an empty directory")
+			return "", nil, "", errs.New(errs.Usage, "a site name or directory is required").WithHint("e.g. `wpf create mysite` or `wpf init` inside an empty directory")
 		}
 		dir = filepath.Join(a.Cwd, o.Name)
 	}
-	if strings.HasPrefix(dir, "~/") {
-		home, _ := os.UserHomeDir()
-		dir = filepath.Join(home, dir[2:])
-	}
-	if !filepath.IsAbs(dir) {
-		dir = filepath.Join(a.Cwd, dir)
-	}
-	dir = filepath.Clean(dir)
-	if r, err := filepath.EvalSymlinks(dir); err == nil {
-		dir = r
+	dir = canonicalPath(a.expandPath(dir))
+
+	sqlPath := ""
+	if o.SQL != "" {
+		if o.SQL == "-" {
+			return "", nil, "", errs.New(errs.InvalidInput, "--sql does not accept stdin ('-')").WithHint("pass a path to a .sql or .sql.gz file")
+		}
+		sqlPath = a.expandPath(o.SQL)
+		if _, err := os.Stat(sqlPath); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return "", nil, "", errs.Wrap(err, errs.NotFound, "SQL file %s not found", o.SQL)
+			}
+			return "", nil, "", errs.Wrap(err, errs.InvalidInput, "open SQL file %s", o.SQL)
+		}
 	}
 
 	name := o.Name
@@ -175,68 +201,82 @@ func (a *App) planSite(o CreateOptions) (string, *site.Manifest, error) {
 		name = site.Slugify(filepath.Base(dir))
 	}
 	if !site.ValidName(name) {
-		return "", nil, errs.New(errs.InvalidInput, "invalid site name %q", name).WithHint("use lowercase letters, digits and dashes, e.g. %s", site.Slugify(name))
+		return "", nil, "", errs.New(errs.InvalidInput, "invalid site name %q", name).WithHint("use lowercase letters, digits and dashes, e.g. %s", site.Slugify(name))
 	}
-	if reservedNames[name] {
-		return "", nil, errs.New(errs.InvalidInput, "%q is reserved", name).WithHint("pick another name")
+	if isReservedName(name) {
+		return "", nil, "", errs.New(errs.InvalidInput, "%q is reserved", name).WithHint("pick another name")
 	}
 
 	if err := a.checkSiteDir(dir); err != nil {
-		return "", nil, err
+		return "", nil, "", err
 	}
 	if fsutil.Exists(filepath.Join(dir, site.ManifestFile)) && !o.Adopt {
-		return "", nil, errs.New(errs.Conflict, "%s already contains a wpf site", dir).WithHint("use `wpf init` inside it to register it on this machine")
+		return "", nil, "", errs.New(errs.Conflict, "%s already contains a wpf site", dir).WithHint("use `wpf init` inside it to register it on this machine")
 	}
 	webroot := site.DefaultWebRoot
+	var m *site.Manifest
 	if o.Adopt {
 		switch {
 		case wp.IsInstalled(filepath.Join(dir, site.DefaultWebRoot)):
 		case wp.IsInstalled(dir):
 			webroot = "."
 		}
-		if existing, err := site.ReadManifest(dir); err == nil {
-			return dir, a.mergeManifest(existing, o), nil
+		existing, err := site.ReadManifest(dir)
+		if err == nil {
+			merged, merr := a.mergeManifest(existing, o)
+			if merr != nil {
+				return "", nil, "", merr
+			}
+			m = merged
+		} else if !errs.Is(err, errs.NotFound) {
+			return "", nil, "", err
 		}
 	} else if empty, err := fsutil.IsDirEmpty(dir); err != nil {
-		return "", nil, err
+		return "", nil, "", err
 	} else if !empty {
-		return "", nil, errs.New(errs.Conflict, "%s is not empty", dir).WithHint("choose a new directory, or run `wpf init` inside it to turn existing files into a site")
+		return "", nil, "", errs.New(errs.Conflict, "%s is not empty", dir).WithHint("choose a new directory, or run `wpf init` inside it to turn existing files into a site")
 	}
 
-	m := &site.Manifest{
-		Name:      name,
-		Domain:    o.Domain,
-		HTTPS:     a.Config.HTTPSByDefault(),
-		PHP:       o.PHP,
-		WebRoot:   webroot,
-		Multisite: o.Multisite,
+	if m == nil {
+		m = &site.Manifest{
+			Name:      name,
+			Domain:    o.Domain,
+			HTTPS:     a.Config.HTTPSByDefault(),
+			PHP:       o.PHP,
+			WebRoot:   webroot,
+			Multisite: o.Multisite,
+		}
+		if m.Domain == "" {
+			m.Domain = name + "." + a.Config.TLD
+		}
+		if o.HTTPS != nil {
+			m.HTTPS = *o.HTTPS
+		}
+		if m.PHP == "" {
+			m.PHP = a.Config.DefaultPHP
+		}
+		dbSpec := o.Database
+		if dbSpec == "" {
+			dbSpec = a.Config.DefaultDatabase
+		}
+		spec, err := site.ParseDatabaseSpec(dbSpec)
+		if err != nil {
+			return "", nil, "", err
+		}
+		m.Database = spec
 	}
-	if m.Domain == "" {
-		m.Domain = name + "." + a.Config.TLD
+
+	if isReservedName(m.Name) {
+		return "", nil, "", errs.New(errs.InvalidInput, "%q is reserved", m.Name).WithHint("pick another name")
 	}
-	if o.HTTPS != nil {
-		m.HTTPS = *o.HTTPS
-	}
-	if m.PHP == "" {
-		m.PHP = a.Config.DefaultPHP
-	}
-	dbSpec := o.Database
-	if dbSpec == "" {
-		dbSpec = a.Config.DefaultDatabase
-	}
-	spec, err := site.ParseDatabaseSpec(dbSpec)
-	if err != nil {
-		return "", nil, err
-	}
-	m.Database = spec
 	if err := validateVersions(m); err != nil {
-		return "", nil, err
+		return "", nil, "", err
 	}
-	return dir, m, m.Validate()
+	return dir, m, sqlPath, m.Validate()
 }
 
 // mergeManifest applies explicit options on top of an existing manifest (adopting a cloned repo).
-func (a *App) mergeManifest(m *site.Manifest, o CreateOptions) *site.Manifest {
+func (a *App) mergeManifest(m *site.Manifest, o CreateOptions) (*site.Manifest, error) {
 	if o.Name != "" {
 		m.Name = o.Name
 	}
@@ -249,12 +289,17 @@ func (a *App) mergeManifest(m *site.Manifest, o CreateOptions) *site.Manifest {
 	if o.HTTPS != nil {
 		m.HTTPS = *o.HTTPS
 	}
-	if o.Database != "" {
-		if spec, err := site.ParseDatabaseSpec(o.Database); err == nil {
-			m.Database = spec
-		}
+	if o.Multisite != "" {
+		m.Multisite = o.Multisite
 	}
-	return m
+	if o.Database != "" {
+		spec, err := site.ParseDatabaseSpec(o.Database)
+		if err != nil {
+			return nil, err
+		}
+		m.Database = spec
+	}
+	return m, nil
 }
 
 func validateVersions(m *site.Manifest) error {
@@ -280,18 +325,21 @@ func (a *App) layoutSite(ctx context.Context, dir string, m *site.Manifest, o Cr
 			return site.Entry{}, err
 		}
 		a.Logf("copying WordPress %s", version)
-		if empty, _ := fsutil.IsDirEmpty(webroot); empty {
-			_ = os.Remove(webroot)
+		empty, err := fsutil.IsDirEmpty(webroot)
+		if err != nil {
+			return site.Entry{}, errs.Wrap(err, errs.Internal, "check webroot %s", webroot)
+		}
+		if empty && (os.Remove(webroot) == nil || !fsutil.Exists(webroot)) {
 			if err := fsutil.CopyTree(core, webroot); err != nil {
-				return site.Entry{}, fmt.Errorf("copy WordPress core: %w", err)
+				return site.Entry{}, errs.Wrap(err, errs.Internal, "copy WordPress core")
 			}
 		} else if err := fsutil.CopyTreeInto(core, webroot); err != nil {
-			return site.Entry{}, fmt.Errorf("copy WordPress core: %w", err)
+			return site.Entry{}, errs.Wrap(err, errs.Internal, "copy WordPress core")
 		}
 	}
 	if cfgPath := wp.ConfigPath(webroot); cfgPath != "" {
 		if _, err := wp.PatchDBSettings(cfgPath); err != nil {
-			return site.Entry{}, fmt.Errorf("update wp-config.php: %w", err)
+			return site.Entry{}, errs.Wrap(err, errs.Internal, "update wp-config.php")
 		}
 	} else if _, err := wp.WriteConfig(webroot, wp.ConfigOptions{TablePrefix: o.TablePrefix}); err != nil {
 		return site.Entry{}, err
@@ -320,9 +368,9 @@ func writeSiteGitignore(dir string) error {
 		if err != nil || strings.Contains(string(b), "/.wpf/") {
 			return err
 		}
-		return os.WriteFile(p, append(b, []byte("\n"+siteGitignore)...), 0o644)
+		return fsutil.WriteFileAtomic(p, append(b, []byte("\n"+siteGitignore)...), 0o644)
 	}
-	return os.WriteFile(p, []byte(siteGitignore), 0o644)
+	return fsutil.WriteFileAtomic(p, []byte(siteGitignore), 0o644)
 }
 
 func (a *App) credentials(o CreateOptions) *Credentials {
@@ -376,16 +424,11 @@ func (a *App) installWordPress(ctx context.Context, s *site.Site, cli wp.CLI, o 
 }
 
 // checkSiteDir refuses directories that must never become a site, because deleting the site
-// deletes its directory: the filesystem root, the home directory or any of its ancestors, and
-// directories that contain or are inside another registered site.
+// deletes its directory: the filesystem root, the home directory or any of its ancestors,
+// wpf's own state home (~/.wpf), and directories that contain or are inside another site.
 func (a *App) checkSiteDir(dir string) error {
-	home, _ := os.UserHomeDir()
-	if home != "" {
-		if r, err := filepath.EvalSymlinks(home); err == nil {
-			home = r
-		}
-	}
-	if dir == "/" || dir == home || (home != "" && strings.HasPrefix(home, dir+string(filepath.Separator))) {
+	dir = canonicalPath(dir)
+	if a.isProtectedDir(dir) {
 		return errs.New(errs.InvalidInput, "refusing to use %s as a site directory", dir).WithHint("create the site in its own directory, e.g. `wpf create mysite`")
 	}
 	entries, err := a.Registry.List()
@@ -393,10 +436,7 @@ func (a *App) checkSiteDir(dir string) error {
 		return err
 	}
 	for _, e := range entries {
-		p := e.Path
-		if r, err := filepath.EvalSymlinks(p); err == nil {
-			p = r
-		}
+		p := canonicalPath(e.Path)
 		switch {
 		case p == dir:
 			// Re-registering the same directory is reported as a conflict by the registry.
@@ -407,4 +447,25 @@ func (a *App) checkSiteDir(dir string) error {
 		}
 	}
 	return nil
+}
+
+func (a *App) isProtectedDir(dir string) bool {
+	if dir == "/" {
+		return true
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		home = canonicalPath(home)
+		if dir == home || strings.HasPrefix(home, dir+string(filepath.Separator)) {
+			return true
+		}
+	}
+	if a.Paths.Home != "" {
+		wpfHome := canonicalPath(a.Paths.Home)
+		if dir == wpfHome ||
+			strings.HasPrefix(dir, wpfHome+string(filepath.Separator)) ||
+			strings.HasPrefix(wpfHome, dir+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
 }

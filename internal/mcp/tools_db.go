@@ -75,7 +75,7 @@ func registerDBTools(s *mcp.Server, a *app.App) {
 	tool(s, "db_import", "Import database", "Load a .sql/.sql.gz dump into the site database, replacing existing tables, then rewrite URLs to this site.", destructive,
 		func(ctx context.Context, in DBImportInput) (*app.Result, error) {
 			rewrite := in.RewriteURLs == nil || *in.RewriteURLs
-			return a.ImportDB(ctx, in.Site, in.File, rewrite)
+			return a.ImportDB(ctx, in.Site, in.File, nil, rewrite)
 		})
 	tool(s, "search_replace", "Search and replace", "Serialization-safe search/replace across all WordPress tables (guid column skipped). Use dry_run to count first.", destructive,
 		func(ctx context.Context, in SearchReplaceInput) (*app.SearchReplaceResult, error) {

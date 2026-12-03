@@ -4,12 +4,14 @@ import (
 	"bufio"
 	"compress/gzip"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -25,7 +27,7 @@ func (a *App) clientCnf(s *site.Site) (string, error) {
 	l := a.Layout(s)
 	p := filepath.Join(l.Run, "client.cnf")
 	content := fmt.Sprintf("[client]\nuser=%s\npassword=%s\nsocket=%s\n", db.User, db.Password, l.MySQLSocket())
-	if err := os.MkdirAll(l.Run, 0o755); err != nil {
+	if err := os.MkdirAll(l.Run, 0o700); err != nil {
 		return "", err
 	}
 	return p, fsutil.WriteFileAtomic(p, []byte(content), 0o600)
@@ -33,6 +35,12 @@ func (a *App) clientCnf(s *site.Site) (string, error) {
 
 // Query runs SQL against a site's database.
 func (a *App) Query(ctx context.Context, query, sql string, readOnly bool, limit int) (*db.Result, error) {
+	if strings.TrimSpace(sql) == "" {
+		return nil, errs.New(errs.Usage, "no SQL given").WithHint("pass a SQL query string")
+	}
+	if limit < 0 {
+		return nil, errs.New(errs.InvalidInput, "limit must be >= 0 (0 = unlimited)")
+	}
 	s, err := a.Site(query)
 	if err != nil {
 		return nil, err
@@ -40,7 +48,11 @@ func (a *App) Query(ctx context.Context, query, sql string, readOnly bool, limit
 	if err := a.ensureRunning(ctx, s); err != nil {
 		return nil, err
 	}
-	return db.Query(ctx, db.ForSocket(a.Layout(s).MySQLSocket()), sql, readOnly, limit)
+	res, err := db.Query(ctx, db.ForSocket(a.Layout(s).MySQLSocket()), sql, readOnly, limit)
+	if err != nil && readOnly && strings.Contains(err.Error(), "READ ONLY") {
+		return nil, errs.As(err).WithHint("pass --write (CLI) or use db_execute (MCP) to modify data")
+	}
+	return res, err
 }
 
 // ExportResult describes a database export.
@@ -51,6 +63,10 @@ type ExportResult struct {
 
 // ExportDB dumps the database to file ("" → app/sql/<name>-<timestamp>.sql; ".gz" compresses; "-" → w).
 func (a *App) ExportDB(ctx context.Context, query, file string, w io.Writer) (*ExportResult, error) {
+	if file == "-" && w == nil {
+		return nil, errs.New(errs.InvalidInput, "stdout export ('-') is not supported here").
+			WithHint("pass a file path or omit file to write to app/sql/")
+	}
 	s, err := a.Site(query)
 	if err != nil {
 		return nil, err
@@ -63,12 +79,15 @@ func (a *App) ExportDB(ctx context.Context, query, file string, w io.Writer) (*E
 		return nil, err
 	}
 	if file == "" {
-		file = filepath.Join(s.SQLDir(), fmt.Sprintf("%s-%s.sql", s.Name, time.Now().Format("20060102-150405")))
+		file = filepath.Join(s.SQLDir(), fmt.Sprintf("%s-%s.sql", s.Name, time.Now().UTC().Format("20060102-150405")))
 	}
 	return a.dump(ctx, s, p, file, w)
 }
 
 func (a *App) dump(ctx context.Context, s *site.Site, p *prepared, file string, w io.Writer) (*ExportResult, error) {
+	if file == "-" && w == nil {
+		return nil, errs.New(errs.InvalidInput, "stdout export ('-') requires a writer")
+	}
 	cnf, err := a.clientCnf(s)
 	if err != nil {
 		return nil, err
@@ -83,9 +102,7 @@ func (a *App) dump(ctx context.Context, s *site.Site, p *prepared, file string, 
 	var f *os.File
 	final := file
 	if file != "-" {
-		if !filepath.IsAbs(file) {
-			final = filepath.Join(a.Cwd, file)
-		}
+		final = a.expandPath(file)
 		if err := os.MkdirAll(filepath.Dir(final), 0o755); err != nil {
 			return nil, err
 		}
@@ -109,7 +126,14 @@ func (a *App) dump(ctx context.Context, s *site.Site, p *prepared, file string, 
 	var stderr strings.Builder
 	cmd.Stdout, cmd.Stderr = dest, &stderr
 	if err := cmd.Run(); err != nil {
-		return nil, errs.New(errs.ProcessFailed, "database export failed: %s", strings.TrimSpace(stderr.String()))
+		if ctx.Err() != nil {
+			return nil, errs.Wrap(ctx.Err(), errs.Cancelled, "database export cancelled")
+		}
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			return nil, errs.Wrap(err, errs.ProcessFailed, "database export failed")
+		}
+		return nil, errs.Wrap(err, errs.ProcessFailed, "database export failed: %s", msg)
 	}
 	if gz != nil {
 		if err := gz.Close(); err != nil {
@@ -139,8 +163,15 @@ func (c *countingWriter) Write(b []byte) (int, error) {
 }
 
 // ImportDB loads a .sql or .sql.gz dump into the site database, then rewrites URLs if the dump
-// came from another domain.
-func (a *App) ImportDB(ctx context.Context, query, file string, rewriteURLs bool) (*Result, error) {
+// came from another domain. When file is "-", SQL is read from stdin (must be non-nil).
+func (a *App) ImportDB(ctx context.Context, query, file string, stdin io.Reader, rewriteURLs bool) (*Result, error) {
+	if file == "" {
+		return nil, errs.New(errs.Usage, "a SQL file path is required").WithHint("pass a .sql or .sql.gz file path")
+	}
+	if file == "-" && stdin == nil {
+		return nil, errs.New(errs.InvalidInput, "stdin import ('-') is not supported here").
+			WithHint("pass a path to a .sql or .sql.gz file")
+	}
 	s, err := a.Site(query)
 	if err != nil {
 		return nil, err
@@ -152,10 +183,10 @@ func (a *App) ImportDB(ctx context.Context, query, file string, rewriteURLs bool
 	if err != nil {
 		return nil, err
 	}
-	if !filepath.IsAbs(file) && file != "-" {
-		file = filepath.Join(a.Cwd, file)
+	if file != "-" {
+		file = a.expandPath(file)
 	}
-	if err := a.importSQL(ctx, s, p, file); err != nil {
+	if err := a.importSQL(ctx, s, p, file, stdin); err != nil {
 		return nil, err
 	}
 	res := &Result{}
@@ -175,18 +206,24 @@ func (a *App) ImportDB(ctx context.Context, query, file string, rewriteURLs bool
 // mysql8Collations are not understood by MariaDB; rewritten on import when targeting MariaDB.
 var mysql8Collation = regexp.MustCompile(`utf8mb4_0900_[a-z_]+`)
 
-func (a *App) importSQL(ctx context.Context, s *site.Site, p *prepared, file string) error {
+func (a *App) importSQL(ctx context.Context, s *site.Site, p *prepared, file string, stdin io.Reader) error {
+	if file == "-" && stdin == nil {
+		return errs.New(errs.InvalidInput, "stdin import ('-') requires an input stream")
+	}
 	cnf, err := a.clientCnf(s)
 	if err != nil {
 		return err
 	}
 	var in io.Reader
 	if file == "-" {
-		in = os.Stdin
+		in = stdin
 	} else {
 		f, err := os.Open(file)
 		if err != nil {
-			return errs.Wrap(err, errs.NotFound, "open %s", file)
+			if errors.Is(err, os.ErrNotExist) {
+				return errs.Wrap(err, errs.NotFound, "open %s", file)
+			}
+			return errs.Wrap(err, errs.InvalidInput, "open %s", file)
 		}
 		defer f.Close()
 		in = f
@@ -200,20 +237,37 @@ func (a *App) importSQL(ctx context.Context, s *site.Site, p *prepared, file str
 		}
 	}
 	if s.Manifest.Database.Engine == site.EngineMariaDB {
-		in = rewriteLines(in, func(line string) string { return mysql8Collation.ReplaceAllString(line, "utf8mb4_unicode_ci") })
+		rw := newLineRewriter(in, func(line string) string { return mysql8Collation.ReplaceAllString(line, "utf8mb4_unicode_ci") })
+		// Close and wait for the goroutine BEFORE f.Close() / gz.Close() run (LIFO defers).
+		defer func() { _ = rw.Close() }()
+		in = rw
 	}
 	cmd := exec.CommandContext(ctx, p.db.Client, "--defaults-file="+cnf, "--default-character-set=utf8mb4", db.Name)
 	var stderr strings.Builder
 	cmd.Stdin, cmd.Stderr = in, &stderr
 	if err := cmd.Run(); err != nil {
-		return errs.New(errs.ProcessFailed, "database import failed: %s", strings.TrimSpace(stderr.String()))
+		if ctx.Err() != nil {
+			return errs.Wrap(ctx.Err(), errs.Cancelled, "database import cancelled")
+		}
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			return errs.Wrap(err, errs.ProcessFailed, "database import failed")
+		}
+		return errs.Wrap(err, errs.ProcessFailed, "database import failed: %s", msg)
 	}
 	return nil
 }
 
-func rewriteLines(r io.Reader, f func(string) string) io.Reader {
+type lineRewriter struct {
+	pr   *io.PipeReader
+	done chan struct{}
+}
+
+func newLineRewriter(r io.Reader, f func(string) string) *lineRewriter {
 	pr, pw := io.Pipe()
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		br := bufio.NewReaderSize(r, 1<<20)
 		bw := bufio.NewWriterSize(pw, 1<<20)
 		for {
@@ -234,7 +288,15 @@ func rewriteLines(r io.Reader, f func(string) string) io.Reader {
 		}
 		pw.CloseWithError(bw.Flush())
 	}()
-	return pr
+	return &lineRewriter{pr: pr, done: done}
+}
+
+func (l *lineRewriter) Read(p []byte) (int, error) { return l.pr.Read(p) }
+
+func (l *lineRewriter) Close() error {
+	err := l.pr.Close()
+	<-l.done
+	return err
 }
 
 // rewriteURLsAfterImport replaces the imported site's URL with this site's URL. Returns a warning on failure.
@@ -266,6 +328,9 @@ type SearchReplaceResult struct {
 
 // SearchReplace runs a serialization-safe search/replace across all tables.
 func (a *App) SearchReplace(ctx context.Context, query, search, replace string, dryRun bool) (*SearchReplaceResult, error) {
+	if search == "" {
+		return nil, errs.New(errs.InvalidInput, "search string cannot be empty")
+	}
 	s, err := a.Site(query)
 	if err != nil {
 		return nil, err
@@ -277,20 +342,39 @@ func (a *App) SearchReplace(ctx context.Context, query, search, replace string, 
 	if err != nil {
 		return nil, err
 	}
-	args := []string{"search-replace", search, replace, "--all-tables-with-prefix", "--skip-columns=guid", "--format=count", "--skip-plugins", "--skip-themes"}
+	n, err := runSearchReplace(ctx, cli, s, search, replace, dryRun)
+	if err != nil {
+		return nil, err
+	}
+	return &SearchReplaceResult{Search: search, Replace: replace, Replacements: n, DryRun: dryRun}, nil
+}
+
+func runSearchReplace(ctx context.Context, cli wp.CLI, s *site.Site, search, replace string, dryRun bool) (int, error) {
+	args := []string{"search-replace", "--all-tables-with-prefix", "--skip-columns=guid", "--format=count", "--skip-plugins", "--skip-themes"}
 	if s.Manifest.Multisite != "" {
 		args = append(args, "--network")
 	}
 	if dryRun {
 		args = append(args, "--dry-run")
 	}
+	// Place flags before "--" so values starting with "-" are never parsed as options.
+	args = append(args, "--", search, replace)
 	out, err := cli.Run(ctx, args...)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
-	n := 0
-	fmt.Sscanf(strings.TrimSpace(out), "%d", &n) //nolint:errcheck // count defaults to 0
-	return &SearchReplaceResult{Search: search, Replace: replace, Replacements: n, DryRun: dryRun}, nil
+	return parseTrailingInt(out), nil
+}
+
+// parseTrailingInt parses the last non-empty line as an integer (ignoring leading PHP notices).
+func parseTrailingInt(s string) int {
+	lines := strings.Split(strings.TrimSpace(s), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		if n, err := strconv.Atoi(strings.TrimSpace(lines[i])); err == nil {
+			return n
+		}
+	}
+	return 0
 }
 
 // searchReplace replaces a URL and its protocol-relative / escaped variants.
@@ -305,16 +389,10 @@ func (a *App) searchReplace(ctx context.Context, cli wp.CLI, s *site.Site, from,
 		)
 	}
 	for _, p := range pairs {
-		args := []string{"search-replace", p[0], p[1], "--all-tables-with-prefix", "--skip-columns=guid", "--format=count", "--skip-plugins", "--skip-themes"}
-		if s.Manifest.Multisite != "" {
-			args = append(args, "--network")
-		}
-		out, err := cli.Run(ctx, args...)
+		n, err := runSearchReplace(ctx, cli, s, p[0], p[1], false)
 		if err != nil {
 			return total, err
 		}
-		n := 0
-		fmt.Sscanf(strings.TrimSpace(out), "%d", &n) //nolint:errcheck
 		total += n
 	}
 	return total, nil
@@ -343,7 +421,7 @@ func (a *App) DBShell(ctx context.Context, query string, args []string, stdio IO
 		if cmd.ProcessState != nil {
 			return cmd.ProcessState.ExitCode(), nil
 		}
-		return 1, err
+		return 1, errs.Wrap(err, errs.ProcessFailed, "run %s client", p.db.Engine)
 	}
 	return 0, nil
 }
@@ -356,5 +434,8 @@ FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() ORDER BY TABLE_NA
 
 // Schema describes a table's columns.
 func (a *App) Schema(ctx context.Context, query, table string) (*db.Result, error) {
+	if strings.TrimSpace(table) == "" {
+		return nil, errs.New(errs.InvalidInput, "table name is required").WithHint("list tables with `wpf db tables`")
+	}
 	return a.Query(ctx, query, "SHOW FULL COLUMNS FROM "+db.QuoteIdent(table), true, 0)
 }

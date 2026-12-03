@@ -166,7 +166,7 @@ func dbImportCmd(e *env) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			res, err := a.ImportDB(cmd.Context(), e.site, args[0], !noRewrite)
+			res, err := a.ImportDB(cmd.Context(), e.site, args[0], os.Stdin, !noRewrite)
 			if err != nil {
 				return err
 			}

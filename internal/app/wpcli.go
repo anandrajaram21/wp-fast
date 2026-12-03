@@ -46,6 +46,9 @@ type IO struct {
 
 // WP runs WP-CLI against a site with the caller's stdio and returns its exit code.
 func (a *App) WP(ctx context.Context, query string, args []string, stdio IO) (int, error) {
+	if len(args) == 0 {
+		return 2, errs.New(errs.Usage, "no WP-CLI command given").WithHint("e.g. `wpf wp plugin list`")
+	}
 	s, err := a.Site(query)
 	if err != nil {
 		return 1, err
@@ -59,8 +62,11 @@ func (a *App) WP(ctx context.Context, query string, args []string, stdio IO) (in
 	}
 	cmd := cli.Command(ctx, args...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdio.In, stdio.Out, stdio.Err
-	if wd := a.Cwd; strings.HasPrefix(wd, s.WebRoot()) {
-		cmd.Dir = wd // let relative paths (e.g. `wp eval-file ./x.php`) work from inside the site
+	if a.Cwd != "" {
+		wd, root := canonicalPath(a.Cwd), canonicalPath(s.WebRoot())
+		if wd == root || strings.HasPrefix(wd, root+string(filepath.Separator)) {
+			cmd.Dir = wd // let relative paths (e.g. `wp eval-file ./x.php`) work from inside the site
+		}
 	}
 	if err := cmd.Run(); err != nil {
 		if cmd.ProcessState != nil {
@@ -90,28 +96,33 @@ func (a *App) WPCapture(ctx context.Context, query string, args []string) (*WPOu
 
 // EvalPHP runs PHP code inside the loaded WordPress environment (like `wp eval-file`).
 func (a *App) EvalPHP(ctx context.Context, query, code string) (*WPOutput, error) {
+	code = strings.TrimSpace(code)
+	if code == "" {
+		return nil, errs.New(errs.Usage, "no PHP code given").WithHint("pass PHP code as an argument, with --file, or on stdin")
+	}
 	s, err := a.Site(query)
 	if err != nil {
 		return nil, err
 	}
-	code = strings.TrimSpace(code)
-	if !strings.HasPrefix(code, "<?php") {
+	lower := strings.ToLower(code)
+	if !strings.HasPrefix(lower, "<?php") && !strings.HasPrefix(lower, "<?=") {
 		code = "<?php\n" + code
 	}
-	f, err := os.CreateTemp(a.Paths.SiteRun(s.ID), "eval-*.php")
+	runDir := a.Paths.SiteRun(s.ID)
+	if err := os.MkdirAll(runDir, 0o700); err != nil {
+		return nil, err
+	}
+	f, err := os.CreateTemp(runDir, "eval-*.php")
 	if err != nil {
-		if err := os.MkdirAll(a.Paths.SiteRun(s.ID), 0o755); err != nil {
-			return nil, err
-		}
-		if f, err = os.CreateTemp(a.Paths.SiteRun(s.ID), "eval-*.php"); err != nil {
-			return nil, err
-		}
+		return nil, err
 	}
 	defer os.Remove(f.Name())
 	if _, err := f.WriteString(code); err != nil {
-		f.Close()
+		_ = f.Close()
 		return nil, err
 	}
-	f.Close()
+	if err := f.Close(); err != nil {
+		return nil, err
+	}
 	return a.WPCapture(ctx, s.ID, []string{"eval-file", filepath.Clean(f.Name())})
 }

@@ -3,6 +3,7 @@ package app
 import (
 	"archive/zip"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/anandrajaram21/wp-fast/internal/errs"
@@ -21,6 +23,11 @@ import (
 // archiveSQL is the dump location inside exported archives.
 const archiveSQL = "app/sql/local.sql"
 
+const (
+	maxImportFiles      = 250_000
+	maxImportTotalBytes = 10 << 30 // 10 GiB total
+)
+
 // ExportSite writes a portable zip of the site: manifest, files and a fresh database dump.
 func (a *App) ExportSite(ctx context.Context, query, out string) (*ExportResult, error) {
 	s, err := a.Site(query)
@@ -28,9 +35,9 @@ func (a *App) ExportSite(ctx context.Context, query, out string) (*ExportResult,
 		return nil, err
 	}
 	if out == "" {
-		out = filepath.Join(a.Cwd, fmt.Sprintf("%s-%s.zip", s.Name, time.Now().Format("20060102-150405")))
-	} else if !filepath.IsAbs(out) {
-		out = filepath.Join(a.Cwd, out)
+		out = filepath.Join(a.Cwd, fmt.Sprintf("%s-%s.zip", s.Name, time.Now().UTC().Format("20060102-150405")))
+	} else {
+		out = a.expandPath(out)
 	}
 	return a.exportTo(ctx, s, out)
 }
@@ -60,6 +67,7 @@ func (a *App) exportTo(ctx context.Context, s *site.Site, out string) (*ExportRe
 	if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {
 		return nil, err
 	}
+	canonOut := canonicalPath(out)
 	tmp := filepath.Join(work, "site.zip")
 	f, err := os.Create(tmp)
 	if err != nil {
@@ -72,13 +80,19 @@ func (a *App) exportTo(ctx context.Context, s *site.Site, out string) (*ExportRe
 			if err != nil {
 				return err
 			}
-			rel, _ := filepath.Rel(s.Path, path)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			rel, rerr := filepath.Rel(s.Path, path)
+			if rerr != nil {
+				return rerr
+			}
 			if rel == "." {
 				return nil
 			}
 			slash := filepath.ToSlash(rel)
 			top := strings.SplitN(slash, "/", 2)[0]
-			if top == ".wpf" || top == "logs" || top == ".git" || slash == "app/sql" || path == out {
+			if top == ".wpf" || top == "logs" || top == ".git" || slash == "app/sql" || canonicalPath(path) == canonOut {
 				if d.IsDir() {
 					return filepath.SkipDir
 				}
@@ -99,20 +113,36 @@ func (a *App) exportTo(ctx context.Context, s *site.Site, out string) (*ExportRe
 	if err != nil {
 		return nil, err
 	}
-	if err := os.Rename(tmp, out); err != nil {
-		// Different filesystem: copy instead.
-		if err := fsutil.CopyFile(tmp, out+".tmp", 0o644); err != nil {
-			return nil, err
-		}
-		if err := os.Rename(out+".tmp", out); err != nil {
-			return nil, err
-		}
+	if err := moveFile(tmp, out); err != nil {
+		return nil, err
 	}
 	fi, err := os.Stat(out)
 	if err != nil {
 		return nil, err
 	}
 	return &ExportResult{File: out, Bytes: fi.Size()}, nil
+}
+
+func moveFile(src, dst string) error {
+	err := os.Rename(src, dst)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, syscall.EXDEV) {
+		return err
+	}
+	// Different filesystem: copy into a unique temp file next to dst, then rename.
+	tf, err := os.CreateTemp(filepath.Dir(dst), "."+filepath.Base(dst)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpDst := tf.Name()
+	_ = tf.Close()
+	defer os.Remove(tmpDst) //nolint:errcheck
+	if err := fsutil.CopyFile(src, tmpDst, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmpDst, dst)
 }
 
 func addZipFile(zw *zip.Writer, path, name string) error {
@@ -148,13 +178,16 @@ type ImportOptions struct {
 // ImportSite creates a new site from an archive or directory (a wpf export, a plain WordPress
 // backup, or any folder with WordPress files plus an optional .sql dump).
 func (a *App) ImportSite(ctx context.Context, o ImportOptions) (*CreateResult, error) {
-	src := o.Source
-	if !filepath.IsAbs(src) {
-		src = filepath.Join(a.Cwd, src)
+	if strings.TrimSpace(o.Source) == "" {
+		return nil, errs.New(errs.Usage, "an import source (zip archive or directory) is required")
 	}
+	src := a.expandPath(o.Source)
 	fi, err := os.Stat(src)
 	if err != nil {
-		return nil, errs.Wrap(err, errs.NotFound, "open %s", o.Source)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, errs.Wrap(err, errs.NotFound, "open %s", o.Source)
+		}
+		return nil, errs.Wrap(err, errs.InvalidInput, "open %s", o.Source)
 	}
 	staging, err := os.MkdirTemp(a.Paths.Run(), "import-")
 	if err != nil {
@@ -164,12 +197,12 @@ func (a *App) ImportSite(ctx context.Context, o ImportOptions) (*CreateResult, e
 
 	if fi.IsDir() {
 		a.Logf("copying %s", src)
-		if err := fsutil.CopyTreeInto(src, staging); err != nil {
+		if err := copyImportDir(ctx, src, staging); err != nil {
 			return nil, err
 		}
 	} else {
 		a.Logf("extracting %s", filepath.Base(src))
-		if err := unzip(src, staging); err != nil {
+		if err := unzip(ctx, src, staging); err != nil {
 			return nil, errs.Wrap(err, errs.InvalidInput, "extract %s", o.Source)
 		}
 	}
@@ -184,6 +217,8 @@ func (a *App) ImportSite(ctx context.Context, o ImportOptions) (*CreateResult, e
 	if m, err := site.ReadManifest(root); err == nil {
 		existing = m
 		_ = os.Remove(filepath.Join(root, site.ManifestFile)) // re-written by Create with the new name/domain
+	} else if !errs.Is(err, errs.NotFound) {
+		return nil, err
 	}
 	if co.Name == "" && co.Dir == "" {
 		if existing != nil {
@@ -203,16 +238,36 @@ func (a *App) ImportSite(ctx context.Context, o ImportOptions) (*CreateResult, e
 			co.Multisite = existing.Multisite
 		}
 	}
-	dir, _, err := a.planSite(co)
+	dir, _, _, err := a.planSite(co)
 	if err != nil {
 		return nil, err
 	}
-	if empty, _ := fsutil.IsDirEmpty(dir); !empty {
+	empty, err := fsutil.IsDirEmpty(dir)
+	if err != nil {
+		return nil, err
+	}
+	if !empty {
 		return nil, errs.New(errs.Conflict, "%s is not empty", dir).WithHint("pass --dir to choose another location")
 	}
+	createdDir := false
+	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
+		return nil, err
+	}
+	if err := os.Mkdir(dir, 0o755); err == nil {
+		createdDir = true
+	} else if !errors.Is(err, os.ErrExist) {
+		return nil, err
+	}
+	cleanup := func() {
+		if createdDir {
+			_ = os.RemoveAll(dir)
+		}
+	}
+
 	// Normalize into the standard layout: <dir>/app/public holds WordPress.
 	webroot := filepath.Join(dir, site.DefaultWebRoot)
 	if err := os.MkdirAll(filepath.Dir(webroot), 0o755); err != nil {
+		cleanup()
 		return nil, err
 	}
 	wpRoot := root
@@ -220,48 +275,132 @@ func (a *App) ImportSite(ctx context.Context, o ImportOptions) (*CreateResult, e
 		wpRoot = filepath.Join(root, site.DefaultWebRoot)
 	}
 	if err := fsutil.CopyTree(wpRoot, webroot); err != nil {
+		cleanup()
 		return nil, err
 	}
 	if wpRoot != root { // keep sibling project files (conf/, README, etc.)
-		entries, _ := os.ReadDir(root)
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			cleanup()
+			return nil, err
+		}
 		for _, e := range entries {
-			if e.Name() == "app" || e.Name() == ".wpf" || e.Name() == "logs" {
+			switch e.Name() {
+			case "app", ".wpf", "logs", "AGENTS.md":
+				// Skip runtime dirs and stale generated AGENTS.md (re-generated by Create with new URL).
 				continue
 			}
-			_ = fsutil.CopyTree(filepath.Join(root, e.Name()), filepath.Join(dir, e.Name()))
+			if err := fsutil.CopyTree(filepath.Join(root, e.Name()), filepath.Join(dir, e.Name())); err != nil {
+				cleanup()
+				return nil, err
+			}
 		}
 	}
 	if sqlFile != "" {
 		keep := filepath.Join(a.Paths.Run(), filepath.Base(staging)+"-"+filepath.Base(sqlFile))
-		if err := os.Rename(sqlFile, keep); err == nil {
-			defer os.Remove(keep)
-			co.SQL = keep
+		if err := moveFile(sqlFile, keep); err != nil {
+			cleanup()
+			return nil, errs.Wrap(err, errs.Internal, "stage SQL dump %s", filepath.Base(sqlFile))
 		}
-		_ = os.Remove(filepath.Join(webroot, filepath.Base(sqlFile)))
+		defer os.Remove(keep)
+		co.SQL = keep
+		// Only delete the SQL file from webroot if it lived directly inside wpRoot.
+		if canonicalPath(filepath.Dir(sqlFile)) == canonicalPath(wpRoot) {
+			_ = os.Remove(filepath.Join(webroot, filepath.Base(sqlFile)))
+		}
 	}
 	co.Dir, co.Adopt = dir, true
 	res, err := a.Create(ctx, co)
 	if err != nil {
-		_ = os.RemoveAll(dir)
+		cleanup()
 		return nil, err
 	}
 	return res, nil
 }
 
-func unzip(archive, dest string) error {
+// copyImportDir copies a local directory into staging while rejecting symlinks that point outside src.
+func copyImportDir(ctx context.Context, src, dst string) error {
+	canonSrc := canonicalPath(src)
+	return filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		target := filepath.Join(dst, rel)
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		switch {
+		case d.IsDir():
+			return os.MkdirAll(target, info.Mode().Perm()|0o700)
+		case info.Mode()&os.ModeSymlink != 0:
+			resolved, rerr := filepath.EvalSymlinks(path)
+			if rerr != nil {
+				return errs.Wrap(rerr, errs.InvalidInput, "unresolvable symlink %q in import source", rel)
+			}
+			resolved = canonicalPath(resolved)
+			if resolved != canonSrc && !strings.HasPrefix(resolved, canonSrc+string(filepath.Separator)) {
+				return errs.New(errs.InvalidInput, "symlink %q escapes import source", rel)
+			}
+			link, err := os.Readlink(path)
+			if err != nil {
+				return err
+			}
+			return os.Symlink(link, target)
+		case info.Mode().IsRegular():
+			return fsutil.CopyFile(path, target, info.Mode().Perm())
+		default:
+			return nil
+		}
+	})
+}
+
+func unzip(ctx context.Context, archive, dest string) error {
 	zr, err := zip.OpenReader(archive)
 	if err != nil {
 		return err
 	}
 	defer zr.Close()
+	if len(zr.File) > maxImportFiles {
+		return fmt.Errorf("archive exceeds maximum entry count (%d)", maxImportFiles)
+	}
+	root, err := os.OpenRoot(dest)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+
+	var totalBytes int64
 	for _, f := range zr.File {
-		name := filepath.Clean(filepath.FromSlash(f.Name))
-		if filepath.IsAbs(name) || name == ".." || strings.HasPrefix(name, ".."+string(filepath.Separator)) || strings.HasPrefix(name, "__MACOSX") {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		slash := filepath.ToSlash(f.Name)
+		if strings.HasPrefix(slash, "__MACOSX/") || slash == "__MACOSX" {
 			continue
 		}
-		p := filepath.Join(dest, name)
+		if strings.HasPrefix(slash, "/") {
+			return fmt.Errorf("archive entry %q is absolute", f.Name)
+		}
+		name := filepath.Clean(filepath.FromSlash(slash))
+		if name == "." {
+			continue
+		}
+		if !filepath.IsLocal(name) {
+			return fmt.Errorf("archive entry %q escapes destination", f.Name)
+		}
 		if f.FileInfo().IsDir() {
-			if err := os.MkdirAll(p, 0o755); err != nil {
+			if err := root.MkdirAll(name, 0o755); err != nil {
 				return err
 			}
 			continue
@@ -269,26 +408,39 @@ func unzip(archive, dest string) error {
 		if !f.Mode().IsRegular() {
 			continue
 		}
-		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-			return err
+		if dir := filepath.Dir(name); dir != "." {
+			if err := root.MkdirAll(dir, 0o755); err != nil {
+				return err
+			}
 		}
 		rc, err := f.Open()
 		if err != nil {
 			return err
 		}
-		out, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+		_ = root.Remove(name)
+		out, err := root.OpenFile(name, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 		if err != nil {
 			rc.Close()
 			return err
 		}
-		_, err = io.Copy(out, rc)
+		rem := maxImportTotalBytes - totalBytes
+		if rem < 0 {
+			_ = out.Close()
+			rc.Close()
+			return fmt.Errorf("archive exceeds maximum extracted size (%d bytes)", maxImportTotalBytes)
+		}
+		n, err := io.Copy(out, io.LimitReader(rc, rem+1))
 		rc.Close()
+		if err == nil && n > rem {
+			err = fmt.Errorf("archive exceeds maximum extracted size (%d bytes)", maxImportTotalBytes)
+		}
 		if cerr := out.Close(); err == nil {
 			err = cerr
 		}
 		if err != nil {
 			return err
 		}
+		totalBytes += n
 	}
 	return nil
 }
@@ -348,7 +500,7 @@ func (a *App) CloneSite(ctx context.Context, query string, o CreateOptions) (*Cr
 		return nil, err
 	}
 	if o.Name == "" {
-		return nil, errs.New(errs.Usage, "a name for the clone is required")
+		return nil, errs.New(errs.Usage, "a name for the clone is required").WithHint("e.g. `wpf clone %s %s-staging`", s.Name, s.Name)
 	}
 	if o.Dir == "" {
 		o.Dir = filepath.Join(filepath.Dir(s.Path), o.Name)
@@ -364,7 +516,7 @@ func (a *App) CloneSite(ctx context.Context, query string, o CreateOptions) (*Cr
 		o.HTTPS = &h
 	}
 	o.Multisite = s.Manifest.Multisite
-	dir, _, err := a.planSite(o)
+	dir, _, _, err := a.planSite(o)
 	if err != nil {
 		return nil, err
 	}
@@ -388,27 +540,40 @@ func (a *App) CloneSite(ctx context.Context, query string, o CreateOptions) (*Cr
 	}
 
 	a.Logf("copying files")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	createdDir := false
+	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
 		return nil, err
+	}
+	if err := os.Mkdir(dir, 0o755); err == nil {
+		createdDir = true
+	} else if !errors.Is(err, os.ErrExist) {
+		return nil, err
+	}
+	cleanup := func() {
+		if createdDir {
+			_ = os.RemoveAll(dir)
+		}
 	}
 	entries, err := os.ReadDir(s.Path)
 	if err != nil {
+		cleanup()
 		return nil, err
 	}
 	for _, e := range entries {
 		switch e.Name() {
-		case ".wpf", "logs", site.ManifestFile:
+		case ".wpf", "logs", site.ManifestFile, "AGENTS.md":
+			// Skip runtime state, old manifest, and AGENTS.md (re-generated with the clone's URL).
 			continue
 		}
 		if err := fsutil.CopyTree(filepath.Join(s.Path, e.Name()), filepath.Join(dir, e.Name())); err != nil {
-			_ = os.RemoveAll(dir)
+			cleanup()
 			return nil, err
 		}
 	}
 	o.Dir, o.Adopt, o.SQL = dir, true, dump
 	res, err := a.Create(ctx, o)
 	if err != nil {
-		_ = os.RemoveAll(dir)
+		cleanup()
 		return nil, err
 	}
 	return res, nil
@@ -424,7 +589,7 @@ type Blueprint struct {
 
 func (a *App) blueprintPath(name string) (string, error) {
 	if !site.ValidName(name) {
-		return "", errs.New(errs.InvalidInput, "invalid blueprint name %q", name)
+		return "", errs.New(errs.InvalidInput, "invalid blueprint name %q", name).WithHint("use lowercase letters, digits and dashes")
 	}
 	return filepath.Join(a.Paths.Blueprints(), name+".zip"), nil
 }
@@ -443,13 +608,13 @@ func (a *App) SaveBlueprint(ctx context.Context, query, name string) (*Blueprint
 	if err != nil {
 		return nil, err
 	}
-	return &Blueprint{Name: name, File: res.File, Bytes: res.Bytes, Created: time.Now()}, nil
+	return &Blueprint{Name: name, File: res.File, Bytes: res.Bytes, Created: time.Now().UTC()}, nil
 }
 
 // Blueprints lists saved blueprints.
 func (a *App) Blueprints() ([]Blueprint, error) {
 	entries, err := os.ReadDir(a.Paths.Blueprints())
-	if err != nil && !os.IsNotExist(err) {
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
 	out := []Blueprint{}
@@ -461,7 +626,7 @@ func (a *App) Blueprints() ([]Blueprint, error) {
 		if err != nil {
 			continue
 		}
-		out = append(out, Blueprint{Name: strings.TrimSuffix(e.Name(), ".zip"), File: filepath.Join(a.Paths.Blueprints(), e.Name()), Bytes: info.Size(), Created: info.ModTime()})
+		out = append(out, Blueprint{Name: strings.TrimSuffix(e.Name(), ".zip"), File: filepath.Join(a.Paths.Blueprints(), e.Name()), Bytes: info.Size(), Created: info.ModTime().UTC()})
 	}
 	return out, nil
 }
@@ -473,7 +638,10 @@ func (a *App) DeleteBlueprint(name string) error {
 		return err
 	}
 	if err := os.Remove(p); err != nil {
-		return errs.Wrap(err, errs.NotFound, "blueprint %q", name)
+		if errors.Is(err, os.ErrNotExist) {
+			return errs.New(errs.NotFound, "blueprint %q not found", name).WithHint("see `wpf blueprint list`")
+		}
+		return errs.Wrap(err, errs.Internal, "delete blueprint %q", name)
 	}
 	return nil
 }

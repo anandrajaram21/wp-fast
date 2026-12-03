@@ -67,7 +67,9 @@ func registerMiscTools(s *mcp.Server, a *app.App) {
 			return MailListOutput{Messages: msgs}, err
 		})
 	tool(s, "mail_read", "Read captured email", "Read one captured email including text and HTML bodies (e.g. to follow a password-reset link).", readOnly,
-		func(ctx context.Context, in MailReadInput) (*app.MailMessage, error) { return a.MailRead(ctx, in.ID) })
+		func(ctx context.Context, in MailReadInput) (*app.MailMessage, error) {
+			return a.MailRead(ctx, "", in.ID)
+		})
 	tool(s, "mail_clear", "Delete captured email", "Delete captured emails for one site or all sites.", destructive,
 		func(ctx context.Context, in MailClearInput) (OKOutput, error) {
 			err := a.MailClear(ctx, in.Site)

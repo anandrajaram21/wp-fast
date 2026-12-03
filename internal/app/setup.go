@@ -81,7 +81,11 @@ func (a *App) Setup(ctx context.Context, o SetupOptions) (*Report, error) {
 		if err := sudo(cmds); err != nil {
 			r.add(Step{Name: "https", OK: false, Detail: errs.As(err).Message, Fix: "run `wpf setup` in a terminal"})
 		} else {
-			r.add(Step{Name: "https", OK: true, Detail: "trusted local certificate authority " + ca.Fingerprint()[:16]})
+			fp := ca.Fingerprint()
+			if len(fp) > 16 {
+				fp = fp[:16]
+			}
+			r.add(Step{Name: "https", OK: true, Detail: "trusted local certificate authority " + fp})
 		}
 	}
 
@@ -95,11 +99,12 @@ func (a *App) Setup(ctx context.Context, o SetupOptions) (*Report, error) {
 	}
 
 	// 3. Privileged ports on Linux.
-	if goruntime.GOOS == "linux" && a.Config.HTTPPort < 1024 {
-		if err := ensureLinuxPorts(ctx, a.Interactive); err != nil {
-			r.add(Step{Name: "ports", OK: false, Detail: errs.As(err).Message, Fix: "sudo sysctl -w net.ipv4.ip_unprivileged_port_start=80"})
+	if goruntime.GOOS == "linux" && (a.Config.HTTPPort < 1024 || a.Config.HTTPSPort < 1024) {
+		minPort := min(a.Config.HTTPPort, a.Config.HTTPSPort)
+		if err := ensureLinuxPorts(ctx, a.Interactive, minPort); err != nil {
+			r.add(Step{Name: "ports", OK: false, Detail: errs.As(err).Message, Fix: "sudo sysctl -w net.ipv4.ip_unprivileged_port_start=" + strconv.Itoa(minPort)})
 		} else {
-			r.add(Step{Name: "ports", OK: true, Detail: "unprivileged processes may bind ports 80/443"})
+			r.add(Step{Name: "ports", OK: true, Detail: "unprivileged processes may bind configured ports"})
 		}
 	}
 
@@ -176,22 +181,23 @@ func (a *App) installHelper(ctx context.Context) error {
 	return nil
 }
 
-func ensureLinuxPorts(ctx context.Context, interactive bool) error {
+func ensureLinuxPorts(ctx context.Context, interactive bool, targetPort int) error {
 	b, err := os.ReadFile("/proc/sys/net/ipv4/ip_unprivileged_port_start")
 	if err == nil {
-		if n, _ := strconv.Atoi(strings.TrimSpace(string(b))); n <= 80 {
+		if n, perr := strconv.Atoi(strings.TrimSpace(string(b))); perr == nil && n <= targetPort {
 			return nil
 		}
 	}
-	if err := privileged.Sudo(ctx, interactive, nil, "sysctl", "-w", "net.ipv4.ip_unprivileged_port_start=80"); err != nil {
+	setting := "net.ipv4.ip_unprivileged_port_start=" + strconv.Itoa(targetPort)
+	if err := privileged.Sudo(ctx, interactive, nil, "sysctl", "-w", setting); err != nil {
 		return err
 	}
-	return privileged.Sudo(ctx, interactive, strings.NewReader("net.ipv4.ip_unprivileged_port_start=80\n"), "tee", "/etc/sysctl.d/50-wpf.conf")
+	return privileged.Sudo(ctx, interactive, strings.NewReader(setting+"\n"), "tee", "/etc/sysctl.d/50-wpf.conf")
 }
 
 // Uninstall reverses Setup's privileged changes (CA trust, helper, hosts entries, autostart).
 func (a *App) Uninstall(ctx context.Context) (*Report, error) {
-	r := &Report{}
+	r := &Report{OK: true}
 	sudo := func(cmds [][]string) error {
 		for _, c := range cmds {
 			if err := privileged.Sudo(ctx, a.Interactive, nil, c[0], c[1:]...); err != nil {
@@ -201,23 +207,45 @@ func (a *App) Uninstall(ctx context.Context) (*Report, error) {
 		return nil
 	}
 	if _, err := a.Daemon.Status(ctx); err == nil {
-		_ = a.Daemon.Shutdown(ctx, false)
+		if err := a.Daemon.Shutdown(ctx, false); err != nil {
+			r.add(Step{Name: "daemon", OK: false, Detail: errs.As(err).Message})
+		} else {
+			r.add(Step{Name: "daemon", OK: true, Detail: "stopped"})
+		}
 	}
-	_ = a.RemoveAutostart(ctx)
+	if err := a.RemoveAutostart(ctx); err != nil {
+		r.add(Step{Name: "autostart", OK: false, Detail: errs.As(err).Message})
+	}
 	if ca, err := certs.Load(a.Paths.CADir()); err == nil {
-		if err := sudo(certs.UntrustCommands(ca)); err != nil {
-			r.add(Step{Name: "https", OK: false, Detail: errs.As(err).Message})
+		cmds := certs.UntrustCommands(ca)
+		if cmds == nil {
+			r.add(Step{Name: "https", OK: false, Detail: "cannot untrust CA automatically on this system", Fix: "remove " + ca.CertPath() + " from your system configuration"})
+		} else if err := sudo(cmds); err != nil {
+			r.add(Step{Name: "https", OK: false, Detail: errs.As(err).Message, Fix: "run `wpf uninstall` in a terminal"})
 		} else {
 			r.add(Step{Name: "https", OK: true, Detail: "removed CA trust"})
 		}
 	}
-	if err := privileged.Sudo(ctx, a.Interactive, strings.NewReader(""), helper.InstallPath, "hosts-sync"); err == nil {
-		r.add(Step{Name: "hosts", OK: true, Detail: "removed wpf entries from /etc/hosts"})
+	if helper.Installed() {
+		if err := privileged.Sudo(ctx, a.Interactive, strings.NewReader(""), helper.InstallPath, "hosts-sync"); err != nil {
+			r.add(Step{Name: "hosts", OK: false, Detail: errs.As(err).Message, Fix: "remove the wpf managed block from /etc/hosts"})
+		} else {
+			r.add(Step{Name: "hosts", OK: true, Detail: "removed wpf entries from /etc/hosts"})
+		}
 	}
 	if err := sudo(helper.UninstallCommands()); err != nil {
 		r.add(Step{Name: "hosts-helper", OK: false, Detail: errs.As(err).Message})
 	} else {
 		r.add(Step{Name: "hosts-helper", OK: true, Detail: "removed"})
+	}
+	if goruntime.GOOS == "linux" {
+		if _, err := os.Stat("/etc/sysctl.d/50-wpf.conf"); err == nil {
+			if err := privileged.Sudo(ctx, a.Interactive, nil, "rm", "-f", "/etc/sysctl.d/50-wpf.conf"); err != nil {
+				r.add(Step{Name: "ports", OK: false, Detail: errs.As(err).Message})
+			} else {
+				r.add(Step{Name: "ports", OK: true, Detail: "removed /etc/sysctl.d/50-wpf.conf"})
+			}
+		}
 	}
 	return r, nil
 }

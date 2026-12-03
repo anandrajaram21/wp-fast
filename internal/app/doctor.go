@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"strings"
 	"time"
 
 	"github.com/anandrajaram21/wp-fast/internal/buildinfo"
@@ -34,16 +35,27 @@ func (a *App) Doctor(ctx context.Context) *Report {
 
 	st, err := a.Daemon.Status(ctx)
 	if err != nil {
-		detail := "not running (starts automatically with `wpf start`)"
-		for _, port := range []int{a.Config.HTTPPort, a.Config.HTTPSPort} {
-			if inUse(port) {
-				detail = fmt.Sprintf("not running, and port %d is in use by another program", port)
-				r.add(Step{Name: "daemon", OK: false, Detail: detail, Fix: fmt.Sprintf("stop the other web server using port %d (check with `lsof -nP -iTCP:%d -sTCP:LISTEN`), or change ports with `wpf config set https_port 8443`", port, port)})
-				break
+		busy := false
+		for _, pc := range []struct {
+			key      string
+			port     int
+			fallback int
+		}{
+			{"http_port", a.Config.HTTPPort, 8080},
+			{"https_port", a.Config.HTTPSPort, 8443},
+		} {
+			if inUse(ctx, pc.port) {
+				busy = true
+				r.add(Step{
+					Name:   "daemon:" + pc.key,
+					OK:     false,
+					Detail: fmt.Sprintf("daemon not running, and port %d is in use by another program", pc.port),
+					Fix:    fmt.Sprintf("stop the other web server using port %d (check with `lsof -nP -iTCP:%d -sTCP:LISTEN`), or run `wpf config set %s %d`", pc.port, pc.port, pc.key, pc.fallback),
+				})
 			}
 		}
-		if detail == "not running (starts automatically with `wpf start`)" {
-			r.add(Step{Name: "daemon", OK: true, Detail: detail})
+		if !busy {
+			r.add(Step{Name: "daemon", OK: true, Detail: "not running (starts automatically with `wpf start`)"})
 		}
 	} else {
 		r.add(Step{Name: "daemon", OK: true, Detail: fmt.Sprintf("running %s (pid %d), mailpit %s", st.Version, st.PID, st.Mailpit)})
@@ -51,15 +63,28 @@ func (a *App) Doctor(ctx context.Context) *Report {
 	r.add(Step{Name: "autostart", OK: true, Detail: map[bool]string{true: "daemon starts at login", false: "off (enable with `wpf daemon autostart`)"}[AutostartInstalled()]})
 
 	m := &hosts.Manager{File: hosts.DefaultFile}
-	entries, _ := a.Registry.List()
+	if !m.Lookup(a.MailpitHost()) {
+		r.add(Step{Name: "hosts:mailpit", OK: false, Detail: a.MailpitHost() + " is missing from /etc/hosts", Fix: "wpf setup"})
+	}
+	entries, err := a.Registry.List()
+	if err != nil {
+		r.add(Step{Name: "registry", OK: false, Detail: err.Error(), Fix: "inspect or fix " + a.Paths.Registry()})
+		return r
+	}
 	for _, e := range entries {
 		s, err := site.Load(e)
 		if err != nil {
 			r.add(Step{Name: "site:" + e.Name, OK: false, Detail: err.Error(), Fix: fmt.Sprintf("restore %s or run `wpf delete %s --keep-files`", e.Path, e.Name)})
 			continue
 		}
-		if !m.Lookup(s.Manifest.Domain) {
-			r.add(Step{Name: "site:" + s.Name, OK: false, Detail: s.Manifest.Domain + " is missing from /etc/hosts", Fix: "wpf setup"})
+		var missing []string
+		for _, h := range s.Hostnames() {
+			if !m.Lookup(h) {
+				missing = append(missing, h)
+			}
+		}
+		if len(missing) > 0 {
+			r.add(Step{Name: "site:" + s.Name, OK: false, Detail: strings.Join(missing, ", ") + " missing from /etc/hosts", Fix: "wpf setup"})
 			continue
 		}
 		r.add(Step{Name: "site:" + s.Name, OK: true, Detail: a.URLs.Home(s)})
@@ -67,8 +92,9 @@ func (a *App) Doctor(ctx context.Context) *Report {
 	return r
 }
 
-func inUse(port int) bool {
-	c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 300*time.Millisecond)
+func inUse(ctx context.Context, port int) bool {
+	d := net.Dialer{Timeout: 300 * time.Millisecond}
+	c, err := d.DialContext(ctx, "tcp", fmt.Sprintf("127.0.0.1:%d", port))
 	if err != nil {
 		return false
 	}

@@ -408,7 +408,7 @@ func agentCmd(e *env) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			res, err := a.InstallAgentFiles(e.siteArg(args))
+			res, err := a.InstallAgentFiles(e.siteArg(args), false)
 			if err != nil {
 				return err
 			}

@@ -77,7 +77,7 @@ func mailCmd(e *env) *cobra.Command {
 			if len(args) == 1 {
 				id = args[0]
 			}
-			m, err := a.MailRead(cmd.Context(), id)
+			m, err := a.MailRead(cmd.Context(), e.site, id)
 			if err != nil {
 				return err
 			}

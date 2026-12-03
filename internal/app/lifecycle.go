@@ -2,9 +2,9 @@ package app
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/anandrajaram21/wp-fast/internal/daemon"
 	"github.com/anandrajaram21/wp-fast/internal/errs"
@@ -52,7 +52,7 @@ func (a *App) startSite(ctx context.Context, s *site.Site) ([]string, error) {
 		return warnings, err
 	}
 	if st.State != daemon.SiteRunning {
-		return warnings, errs.New(errs.ProcessFailed, "site %s is %s", s.Name, st)
+		return warnings, errs.New(errs.ProcessFailed, "site %s is %s", s.Name, st).WithHint("check logs with `wpf logs %s`", s.Name)
 	}
 	return warnings, nil
 }
@@ -63,7 +63,10 @@ func (a *App) ensureRunning(ctx context.Context, s *site.Site) error {
 		return nil
 	}
 	a.Logf("starting %s", s.Name)
-	_, err := a.startSite(ctx, s)
+	warnings, err := a.startSite(ctx, s)
+	for _, w := range warnings {
+		a.Logf("warning: %s", w)
+	}
 	return err
 }
 
@@ -77,6 +80,8 @@ func (a *App) Stop(ctx context.Context, query string) (*Result, error) {
 		if _, err := a.Daemon.StopSite(ctx, s.ID); err != nil {
 			return nil, err
 		}
+	} else if !errs.Is(err, errs.Unavailable) {
+		return nil, err
 	}
 	return &Result{Site: a.info(ctx, s)}, nil
 }
@@ -91,6 +96,8 @@ func (a *App) Restart(ctx context.Context, query string) (*Result, error) {
 		if _, err := a.Daemon.StopSite(ctx, s.ID); err != nil {
 			return nil, err
 		}
+	} else if !errs.Is(err, errs.Unavailable) {
+		return nil, err
 	}
 	warnings, err := a.startSite(ctx, s)
 	if err != nil {
@@ -103,14 +110,21 @@ func (a *App) Restart(ctx context.Context, query string) (*Result, error) {
 func (a *App) StopAll(ctx context.Context) ([]SiteSummary, error) {
 	st, err := a.Daemon.Status(ctx)
 	if err != nil {
-		return a.List(ctx)
+		if errs.Is(err, errs.Unavailable) {
+			return a.List(ctx)
+		}
+		return nil, err
 	}
+	var stopErrs []error
 	for _, s := range st.Sites {
 		if s.State != daemon.SiteStopped {
 			if _, err := a.Daemon.StopSite(ctx, s.ID); err != nil {
-				return nil, err
+				stopErrs = append(stopErrs, err)
 			}
 		}
+	}
+	if len(stopErrs) > 0 {
+		return nil, errors.Join(stopErrs...)
 	}
 	return a.List(ctx)
 }
@@ -125,35 +139,39 @@ type DeleteResult struct {
 }
 
 // Delete stops and unregisters a site, deleting its directory unless keepFiles is set.
+// Works even when the site's directory or wpf.json is missing/corrupt so broken entries
+// can always be cleaned up.
 func (a *App) Delete(ctx context.Context, query string, keepFiles bool) (*DeleteResult, error) {
-	s, err := a.Site(query)
+	e, err := a.Registry.Find(query, a.Cwd)
 	if err != nil {
 		return nil, err
 	}
 	if _, err := a.Daemon.Status(ctx); err == nil {
-		if _, err := a.Daemon.StopSite(ctx, s.ID); err != nil {
+		if _, err := a.Daemon.StopSite(ctx, e.ID); err != nil {
 			return nil, err
 		}
+	} else if !errs.Is(err, errs.Unavailable) {
+		return nil, err
 	}
-	if err := a.Registry.Remove(ctx, s.ID); err != nil {
+	if err := a.Registry.Remove(ctx, e.ID); err != nil {
 		return nil, err
 	}
 	a.reloadDaemon(ctx)
-	res := &DeleteResult{ID: s.ID, Name: s.Name, Path: s.Path}
+	res := &DeleteResult{ID: e.ID, Name: e.Name, Path: e.Path}
 	if w := a.syncHosts(ctx); w != "" {
 		res.Warnings = append(res.Warnings, w)
 	}
-	_ = os.RemoveAll(a.Paths.SiteRun(s.ID))
+	_ = os.RemoveAll(a.Paths.SiteRun(e.ID))
 	if !keepFiles {
-		// Only delete directories that are recognisably wpf sites, and never home or root.
-		home, _ := os.UserHomeDir()
-		if s.Path == "/" || s.Path == home || (home != "" && strings.HasPrefix(home, s.Path+string(filepath.Separator))) {
-			res.Warnings = append(res.Warnings, "refused to delete "+s.Path+"; remove the site files manually")
+		// Only delete directories that are recognisably wpf sites, and never home, ~/.wpf, or root.
+		canonPath := canonicalPath(e.Path)
+		if a.isProtectedDir(canonPath) {
+			res.Warnings = append(res.Warnings, "refused to delete "+e.Path+"; remove the site files manually")
 			return res, nil
 		}
-		if _, err := os.Stat(filepath.Join(s.Path, site.ManifestFile)); err == nil {
-			if err := os.RemoveAll(s.Path); err != nil {
-				return res, errs.Wrap(err, errs.Internal, "delete %s", s.Path)
+		if _, err := os.Stat(filepath.Join(e.Path, site.ManifestFile)); err == nil {
+			if err := os.RemoveAll(e.Path); err != nil {
+				return nil, errs.Wrap(err, errs.Internal, "delete %s", e.Path)
 			}
 			res.FilesDeleted = true
 		}

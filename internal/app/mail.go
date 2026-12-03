@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -52,7 +53,17 @@ type mpSummary struct {
 }
 
 func (m mpSummary) toMessage() MailMessage {
-	out := MailMessage{ID: m.ID, Subject: m.Subject, From: m.From.String(), Date: m.Created, Tags: m.Tags, Snippet: m.Snippet, Text: m.Text, HTML: m.HTML}
+	out := MailMessage{
+		ID:      m.ID,
+		Subject: m.Subject,
+		From:    m.From.String(),
+		To:      make([]string, 0, len(m.To)),
+		Date:    m.Created,
+		Tags:    m.Tags,
+		Snippet: m.Snippet,
+		Text:    m.Text,
+		HTML:    m.HTML,
+	}
 	if !m.Date.IsZero() {
 		out.Date = m.Date
 	}
@@ -78,16 +89,23 @@ func (a *App) mailpit(ctx context.Context, method, path string, body any, out an
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+	hc := a.httpClient
+	if hc == nil {
+		hc = &http.Client{Timeout: 10 * time.Second}
+	}
+	resp, err := hc.Do(req)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			return errs.Wrap(err, errs.Cancelled, "mail request cancelled")
+		}
 		return errs.Wrap(err, errs.NotRunning, "mail capture (Mailpit) is not running").WithHint("it runs while any site is running; start a site with `wpf start`")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
-		return errs.New(errs.NotFound, "message not found")
+		return errs.New(errs.NotFound, "message not found").WithHint("list messages with `wpf mail list`")
 	}
 	if resp.StatusCode >= 300 {
-		b, _ := io.ReadAll(resp.Body)
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		return errs.New(errs.Internal, "mailpit: HTTP %d: %s", resp.StatusCode, bytes.TrimSpace(b))
 	}
 	if out != nil {
@@ -122,10 +140,22 @@ func (a *App) MailList(ctx context.Context, siteQuery string, limit int) ([]Mail
 	return out, nil
 }
 
-// MailRead returns one email including its text and HTML bodies. id "latest" reads the newest.
-func (a *App) MailRead(ctx context.Context, id string) (*MailMessage, error) {
+// MailRead returns one email including its text and HTML bodies. id "latest" reads the newest
+// message (scoped to siteQuery when non-empty).
+func (a *App) MailRead(ctx context.Context, siteQuery, id string) (*MailMessage, error) {
 	if id == "" || id == "latest" {
-		id = "latest"
+		if siteQuery != "" {
+			msgs, err := a.MailList(ctx, siteQuery, 1)
+			if err != nil {
+				return nil, err
+			}
+			if len(msgs) == 0 {
+				return nil, errs.New(errs.NotFound, "no captured emails for site %q", siteQuery).WithHint("trigger an email or check all sites with `wpf mail list --all`")
+			}
+			id = msgs[0].ID
+		} else {
+			id = "latest"
+		}
 	}
 	var m mpSummary
 	if err := a.mailpit(ctx, http.MethodGet, "message/"+url.PathEscape(id), nil, &m); err != nil {
