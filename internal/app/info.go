@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 
 	"github.com/anandrajaram21/wp-fast/internal/daemon"
 	"github.com/anandrajaram21/wp-fast/internal/db"
@@ -27,9 +28,21 @@ type SiteInfo struct {
 	PHP       string            `json:"php"`
 	WordPress string            `json:"wordpress,omitempty"`
 	Multisite string            `json:"multisite,omitempty"`
+	Platform  string            `json:"platform,omitempty"`
+	VIP       *VIPInfo          `json:"vip,omitempty"`
 	Database  DBInfo            `json:"database"`
 	MailURL   string            `json:"mail_url"`
 	Logs      map[string]string `json:"logs"`
+}
+
+// VIPInfo describes a WordPress VIP site.
+type VIPInfo struct {
+	// MUPlugins is the vip-go-mu-plugins-built commit pinned in wpf.json.
+	MUPlugins string `json:"mu_plugins"`
+	// MUPluginsInstalled is the commit currently in wp-content/mu-plugins (synced on start).
+	MUPluginsInstalled string `json:"mu_plugins_installed,omitempty"`
+	// Repo is the absolute path of the linked VIP application repository.
+	Repo string `json:"repo,omitempty"`
 }
 
 // DBInfo describes how to connect to a site's database.
@@ -119,6 +132,19 @@ func (a *App) info(ctx context.Context, s *site.Site) *SiteInfo {
 	if err != nil || dbVersion == "" {
 		dbVersion = s.Manifest.Database.Version
 	}
+	var vip *VIPInfo
+	if s.Manifest.IsVIP() {
+		vip = &VIPInfo{MUPluginsInstalled: wp.VIPMUPluginsCommit(s.WebRoot())}
+		if v := s.Manifest.VIP; v != nil {
+			vip.MUPlugins = v.MUPlugins
+			if v.Repo != "" {
+				vip.Repo = v.Repo
+				if !filepath.IsAbs(vip.Repo) {
+					vip.Repo = filepath.Join(s.Path, vip.Repo)
+				}
+			}
+		}
+	}
 	return &SiteInfo{
 		ID:        s.ID,
 		Name:      s.Name,
@@ -134,6 +160,8 @@ func (a *App) info(ctx context.Context, s *site.Site) *SiteInfo {
 		PHP:       phpVersion,
 		WordPress: wp.Version(s.WebRoot()),
 		Multisite: s.Manifest.Multisite,
+		Platform:  s.Manifest.Platform,
+		VIP:       vip,
 		Database: DBInfo{
 			Engine:   s.Manifest.Database.Engine,
 			Version:  dbVersion,

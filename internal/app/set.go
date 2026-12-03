@@ -20,13 +20,128 @@ type SetOptions struct {
 	HTTPS    *bool     `json:"https,omitempty"`
 	Database *string   `json:"database,omitempty"`
 	Aliases  *[]string `json:"aliases,omitempty"`
+	// VIP turns WordPress VIP mode on or off.
+	VIP *bool `json:"vip,omitempty"`
+	// VIPRepo links a VIP application repository into wp-content (implies VIP on).
+	VIPRepo *string `json:"vip_repo,omitempty"`
+	// VIPMUPlugins re-pins VIP's mu-plugins to a branch, tag or commit (implies VIP on).
+	VIPMUPlugins *string `json:"vip_mu_plugins,omitempty"`
 }
 
-// Set changes a site's PHP version, domain, HTTPS or database engine, migrating data and URLs.
+func (o SetOptions) changesVIP() bool {
+	return o.VIP != nil || o.VIPRepo != nil || o.VIPMUPlugins != nil
+}
+
+func (o SetOptions) changesBase() bool {
+	return o.PHP != nil || o.Domain != nil || o.HTTPS != nil || o.Database != nil || o.Aliases != nil
+}
+
+// Set changes a site's PHP version, domain, HTTPS, database engine or VIP mode, migrating data and URLs.
 func (a *App) Set(ctx context.Context, query string, o SetOptions) (*Result, error) {
-	if o.PHP == nil && o.Domain == nil && o.HTTPS == nil && o.Database == nil && o.Aliases == nil {
-		return nil, errs.New(errs.Usage, "nothing to change").WithHint("pass one or more of --php, --domain, --https, --db, --alias (MCP: php, domain, https, db, aliases)")
+	if !o.changesBase() && !o.changesVIP() {
+		return nil, errs.New(errs.Usage, "nothing to change").WithHint("pass one or more of --php, --domain, --https, --db, --alias, --vip, --vip-repo, --vip-mu-plugins (MCP: php, domain, https, db, aliases, vip, vip_repo, vip_mu_plugins)")
 	}
+	if o.VIP != nil && !*o.VIP && (o.VIPRepo != nil || o.VIPMUPlugins != nil) {
+		return nil, errs.New(errs.Usage, "--vip off cannot be combined with --vip-repo or --vip-mu-plugins")
+	}
+	if !o.changesVIP() {
+		return a.setBase(ctx, query, o)
+	}
+	var warnings []string
+	if o.changesBase() {
+		res, err := a.setBase(ctx, query, o)
+		if err != nil {
+			return nil, err
+		}
+		warnings = res.Warnings
+		if q := res.Site; q != nil {
+			query = q.ID
+		}
+	}
+	res, err := a.setVIP(ctx, query, o)
+	if err != nil {
+		return nil, err
+	}
+	res.Warnings = append(warnings, res.Warnings...)
+	return res, nil
+}
+
+// setVIP turns VIP mode on or off, links a VIP repository, or re-pins the VIP mu-plugins.
+func (a *App) setVIP(ctx context.Context, query string, o SetOptions) (*Result, error) {
+	s, err := a.Site(query)
+	if err != nil {
+		return nil, err
+	}
+	enable := o.VIP == nil || *o.VIP
+	if !enable && !s.Manifest.IsVIP() {
+		return &Result{Site: a.info(ctx, s)}, nil
+	}
+	old := *s.Manifest
+	if old.VIP != nil {
+		v := *old.VIP
+		old.VIP = &v
+	}
+	var warnings []string
+	if enable {
+		repo := ""
+		if o.VIPRepo != nil {
+			repo = *o.VIPRepo
+		}
+		plan, err := a.planVIP(s.WebRoot(), repo)
+		if err != nil {
+			return nil, err
+		}
+		ref := ""
+		if o.VIPMUPlugins != nil {
+			if ref = *o.VIPMUPlugins; ref == "" {
+				ref = "master"
+			}
+		}
+		m := *s.Manifest
+		if m.VIP != nil {
+			v := *m.VIP
+			m.VIP = &v
+		}
+		w, err := a.applyVIP(ctx, s.Path, &m, plan, ref)
+		warnings = append(warnings, w...)
+		if err != nil {
+			return nil, err
+		}
+		s.Manifest = &m
+	} else {
+		w, err := a.disableVIP(ctx, s)
+		warnings = append(warnings, w...)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := site.WriteManifest(s.Path, s.Manifest); err != nil {
+		return nil, err
+	}
+	// PHP revalidates changed files on every request, but restart a running site so long-lived
+	// workers drop any state from the old mu-plugins.
+	if st, ok := a.statuses(ctx)[s.ID]; ok && st.State != daemon.SiteStopped && !manifestVIPEqual(&old, s.Manifest) {
+		if _, err := a.Daemon.StopSite(ctx, s.ID); err != nil {
+			return nil, err
+		}
+		w, err := a.startSite(ctx, s)
+		warnings = append(warnings, w...)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return &Result{Site: a.info(ctx, s), Warnings: warnings}, nil
+}
+
+func manifestVIPEqual(a, b *site.Manifest) bool {
+	if a.Platform != b.Platform || (a.VIP == nil) != (b.VIP == nil) {
+		return false
+	}
+	return a.VIP == nil || *a.VIP == *b.VIP
+}
+
+// setBase changes a site's PHP version, domain, HTTPS or database engine, migrating data and URLs.
+func (a *App) setBase(ctx context.Context, query string, o SetOptions) (*Result, error) {
 	s, err := a.Site(query)
 	if err != nil {
 		return nil, err

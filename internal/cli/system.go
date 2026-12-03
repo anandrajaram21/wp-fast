@@ -326,7 +326,7 @@ func configCmd(e *env) *cobra.Command {
 func runtimeCmd(e *env) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "runtime",
-		Short: "Manage downloaded PHP, MySQL, MariaDB, Mailpit and WP-CLI versions",
+		Short: "Manage downloaded PHP, MySQL, MariaDB, Mailpit, WP-CLI and VIP mu-plugins versions",
 	}
 	list := &cobra.Command{
 		Use:     "list",
@@ -368,9 +368,9 @@ func runtimeCmd(e *env) *cobra.Command {
 		},
 	}
 	install := &cobra.Command{
-		Use:     "install <php|mysql|mariadb|mailpit|wp-cli> [version]",
+		Use:     "install <php|mysql|mariadb|mailpit|wp-cli|vip-mu-plugins> [version]",
 		Short:   "Download a runtime ahead of time",
-		Example: "  wpf runtime install php 8.3\n  wpf runtime install mysql 8.0",
+		Example: "  wpf runtime install php 8.3\n  wpf runtime install mysql 8.0\n  wpf runtime install vip-mu-plugins master",
 		Args:    cobra.RangeArgs(1, 2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			a, err := e.app()

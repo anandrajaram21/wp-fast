@@ -37,6 +37,11 @@ func (a *App) startSite(ctx context.Context, s *site.Site) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	w, err := a.syncVIP(ctx, s)
+	warnings = append(warnings, w...)
+	if err != nil {
+		return warnings, err
+	}
 	l := a.Layout(s)
 	if err := services.EnsureDataDir(ctx, a.Paths, l, services.DBOptions{DB: p.db, Port: s.DBPort}, a.Logf); err != nil {
 		return nil, err

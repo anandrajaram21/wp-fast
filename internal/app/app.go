@@ -231,7 +231,7 @@ func (a *App) RuntimesList() (*RuntimeListResult, error) {
 	}, nil
 }
 
-// RuntimeInstall installs a runtime component (php, mysql, mariadb, mailpit, wp-cli).
+// RuntimeInstall installs a runtime component (php, mysql, mariadb, mailpit, wp-cli, vip-mu-plugins).
 func (a *App) RuntimeInstall(ctx context.Context, kind, version string) (any, error) {
 	switch runtime.Kind(kind) {
 	case runtime.KindPHP:
@@ -259,8 +259,14 @@ func (a *App) RuntimeInstall(ctx context.Context, kind, version string) (any, er
 			return nil, errs.New(errs.InvalidInput, "wp-cli uses a pinned version; omit version argument")
 		}
 		return a.Runtimes.WPCLI(ctx)
+	case runtime.KindVIPMUPlugins:
+		dir, sha, err := a.Runtimes.VIPMUPlugins(ctx, version)
+		if err != nil {
+			return nil, err
+		}
+		return runtime.Installed{Kind: runtime.KindVIPMUPlugins, Version: sha, Path: dir}, nil
 	default:
-		return nil, errs.New(errs.InvalidInput, "unknown runtime %q", kind).WithHint("use php, mysql, mariadb, mailpit or wp-cli")
+		return nil, errs.New(errs.InvalidInput, "unknown runtime %q", kind).WithHint("use php, mysql, mariadb, mailpit, wp-cli or vip-mu-plugins")
 	}
 }
 

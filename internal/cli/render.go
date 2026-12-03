@@ -39,6 +39,7 @@ func renderSite(w io.Writer, s *app.SiteInfo) {
 		{"PHP", s.PHP},
 		{"Database", db},
 		{"Multisite", s.Multisite},
+		{"Platform", platformLine(s)},
 		{"Mail", st.URL(s.MailURL)},
 	}
 	if len(s.Logs) > 0 {
@@ -112,4 +113,22 @@ func openBrowser(ctx context.Context, url string) error {
 		name = "open"
 	}
 	return exec.CommandContext(ctx, name, url).Start()
+}
+
+// platformLine describes a VIP site's platform ("" for regular sites, so the row is hidden).
+func platformLine(s *app.SiteInfo) string {
+	if s.VIP == nil {
+		return s.Platform
+	}
+	line := "WordPress VIP"
+	if sha := s.VIP.MUPlugins; sha != "" {
+		if len(sha) > 12 {
+			sha = sha[:12]
+		}
+		line += " · mu-plugins " + sha
+	}
+	if s.VIP.Repo != "" {
+		line += " · " + tildePath(s.VIP.Repo)
+	}
+	return line
 }

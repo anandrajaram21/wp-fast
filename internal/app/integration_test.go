@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/anandrajaram21/wp-fast/internal/config"
+	"github.com/anandrajaram21/wp-fast/internal/site"
 )
 
 func TestSiteLifecycle(t *testing.T) {
@@ -128,7 +129,43 @@ func TestSiteLifecycle(t *testing.T) {
 		t.Fatalf("set https off: %+v %v", set, err)
 	}
 
-	for _, name := range []string{"ittest", "ittest-copy"} {
+	// WordPress VIP: a multisite VIP site from scratch, then a regular site converted on and off.
+	vip, err := a.Create(ctx, CreateOptions{Name: "itvip", VIP: true, Multisite: site.MultisiteSubdirectory})
+	if err != nil {
+		t.Fatalf("create VIP: %v", err)
+	}
+	if vip.Site.Platform != site.PlatformVIP || vip.Site.VIP == nil || len(vip.Site.VIP.MUPlugins) != 40 || vip.Site.VIP.MUPluginsInstalled != vip.Site.VIP.MUPlugins {
+		t.Fatalf("VIP info: %+v", vip.Site.VIP)
+	}
+	if vip.Admin == nil || vip.Admin.User != vipAdminUser {
+		t.Fatalf("VIP admin: %+v", vip.Admin)
+	}
+	get(t, client, vip.Site.URL+"/")
+	if got := get(t, client, vip.Site.URL+"/wp-json/"); !strings.Contains(got, `"vip\/v1"`) {
+		t.Fatalf("vip/v1 REST namespace missing: %.300s", got)
+	}
+	const probe = `echo json_encode([defined("VIP_GO_APP_ENVIRONMENT"), function_exists("wpcom_vip_load_plugin"), defined("SUNRISE")]);`
+	if out, err := a.EvalPHP(ctx, "itvip", probe); err != nil || strings.TrimSpace(out.Stdout) != "[true,true,true]" {
+		t.Fatalf("VIP eval: %+v %v", out, err)
+	}
+
+	on, offVIP := true, false
+	if res, err := a.Set(ctx, "ittest-copy", SetOptions{VIP: &on}); err != nil || res.Site.Platform != site.PlatformVIP {
+		t.Fatalf("set --vip on: %+v %v", res, err)
+	}
+	if out, err := a.EvalPHP(ctx, "ittest-copy", probe); err != nil || strings.TrimSpace(out.Stdout) != "[true,true,false]" {
+		t.Fatalf("converted VIP eval: %+v %v", out, err)
+	}
+	res2, err := a.Set(ctx, "ittest-copy", SetOptions{VIP: &offVIP})
+	if err != nil || res2.Site.Platform != "" || res2.Site.VIP != nil {
+		t.Fatalf("set --vip off: %+v %v", res2, err)
+	}
+	if out, err := a.EvalPHP(ctx, "ittest-copy", probe); err != nil || strings.TrimSpace(out.Stdout) != "[false,false,false]" {
+		t.Fatalf("VIP off eval: %+v %v", out, err)
+	}
+	get(t, client, res2.Site.URL+"/")
+
+	for _, name := range []string{"ittest", "ittest-copy", "itvip"} {
 		if _, err := a.Delete(ctx, name, false); err != nil {
 			t.Fatalf("delete %s: %v", name, err)
 		}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/anandrajaram21/wp-fast/internal/errs"
@@ -54,6 +55,8 @@ func TestManifestValidate(t *testing.T) {
 		"escaping root": func(m *Manifest) { m.WebRoot = "../outside" },
 		"abs root":      func(m *Manifest) { m.WebRoot = "/etc" },
 		"multisite":     func(m *Manifest) { m.Multisite = "maybe" },
+		"platform":      func(m *Manifest) { m.Platform = "pantheon" },
+		"vip commit":    func(m *Manifest) { m.Platform, m.VIP = PlatformVIP, &VIPSpec{MUPlugins: "master"} },
 	}
 	for name, mutate := range mutations {
 		m := validManifest()
@@ -61,6 +64,30 @@ func TestManifestValidate(t *testing.T) {
 		if err := m.Validate(); err == nil {
 			t.Errorf("%s: expected validation error", name)
 		}
+	}
+}
+
+func TestManifestVIP(t *testing.T) {
+	m := validManifest()
+	if m.IsVIP() {
+		t.Fatal("regular site reported as VIP")
+	}
+	m.Platform = PlatformVIP
+	m.VIP = &VIPSpec{MUPlugins: strings.Repeat("0a", 20), Repo: "../client-repo"}
+	dir := t.TempDir()
+	if err := WriteManifest(dir, m); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReadManifest(dir)
+	if err != nil || !got.IsVIP() || got.VIP.MUPlugins != m.VIP.MUPlugins || got.VIP.Repo != "../client-repo" {
+		t.Fatalf("round trip: %+v %v", got, err)
+	}
+	// Regular sites keep an unchanged wpf.json (no platform keys).
+	if err := WriteManifest(dir, validManifest()); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, ManifestFile)); strings.Contains(string(b), "platform") || strings.Contains(string(b), "vip") {
+		t.Fatalf("regular manifest mentions VIP: %s", b)
 	}
 }
 

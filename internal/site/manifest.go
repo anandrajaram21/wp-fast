@@ -34,6 +34,21 @@ const (
 	EngineMariaDB = "mariadb"
 )
 
+// Hosting platforms a site can emulate.
+const (
+	PlatformWordPress = ""    // plain WordPress
+	PlatformVIP       = "vip" // WordPress VIP: platform mu-plugins, VIP wp-config, VIP repo layout
+)
+
+// VIPSpec holds the WordPress VIP settings of a site.
+type VIPSpec struct {
+	// MUPlugins is the pinned commit of Automattic/vip-go-mu-plugins-built.
+	MUPlugins string `json:"mu_plugins,omitempty"`
+	// Repo is the VIP code repository (themes, plugins, client-mu-plugins, vip-config, ...)
+	// linked into wp-content, relative to the site directory.
+	Repo string `json:"repo,omitempty"`
+}
+
 // SystemVersion means "use binaries found on PATH" instead of a managed download.
 const SystemVersion = "system"
 
@@ -73,12 +88,18 @@ type Manifest struct {
 	Database  DatabaseSpec `json:"database"`
 	WebRoot   string       `json:"webroot"`
 	Multisite string       `json:"multisite,omitempty"`
+	Platform  string       `json:"platform,omitempty"`
+	VIP       *VIPSpec     `json:"vip,omitempty"`
 }
+
+// IsVIP reports whether the site runs in WordPress VIP mode.
+func (m *Manifest) IsVIP() bool { return m.Platform == PlatformVIP }
 
 var (
 	nameRe    = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 	domainRe  = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}$`)
 	versionRe = regexp.MustCompile(`^\d+\.\d+(\.\d+)?$`)
+	commitRe  = regexp.MustCompile(`^[0-9a-f]{40}$`)
 )
 
 // ValidName reports whether s is a valid site name.
@@ -142,6 +163,14 @@ func (m *Manifest) Validate() error {
 	case MultisiteNone, MultisiteSubdirectory, MultisiteSubdomain:
 	default:
 		return errs.New(errs.InvalidInput, "invalid multisite mode %q", m.Multisite).WithHint("use subdirectory or subdomain")
+	}
+	switch m.Platform {
+	case PlatformWordPress, PlatformVIP:
+	default:
+		return errs.New(errs.InvalidInput, "invalid platform %q", m.Platform).WithHint("use \"vip\" or leave it empty")
+	}
+	if m.VIP != nil && m.VIP.MUPlugins != "" && !commitRe.MatchString(m.VIP.MUPlugins) {
+		return errs.New(errs.InvalidInput, "invalid VIP mu-plugins commit %q", m.VIP.MUPlugins).WithHint("use a full 40-character commit SHA")
 	}
 	return nil
 }

@@ -68,6 +68,11 @@ func (a *App) exportTo(ctx context.Context, s *site.Site, out string) (*ExportRe
 		return nil, err
 	}
 	canonOut := canonicalPath(out)
+	// VIP's platform mu-plugins (~1 GB) are re-installed from wpf.json's pinned commit on import.
+	skipMU := ""
+	if s.Manifest.IsVIP() && wp.VIPMUPluginsCommit(s.WebRoot()) != "" {
+		skipMU = wp.MUPluginsDir(s.WebRoot())
+	}
 	tmp := filepath.Join(work, "site.zip")
 	f, err := os.Create(tmp)
 	if err != nil {
@@ -92,7 +97,7 @@ func (a *App) exportTo(ctx context.Context, s *site.Site, out string) (*ExportRe
 			}
 			slash := filepath.ToSlash(rel)
 			top := strings.SplitN(slash, "/", 2)[0]
-			if top == ".wpf" || top == "logs" || top == ".git" || slash == "app/sql" || canonicalPath(path) == canonOut {
+			if top == ".wpf" || top == "logs" || top == ".git" || slash == "app/sql" || canonicalPath(path) == canonOut || path == skipMU {
 				if d.IsDir() {
 					return filepath.SkipDir
 				}
@@ -242,6 +247,12 @@ func (a *App) ImportSite(ctx context.Context, o ImportOptions) (*CreateResult, e
 		}
 		if co.Multisite == "" {
 			co.Multisite = existing.Multisite
+		}
+		if existing.IsVIP() {
+			co.VIP = true
+			if co.VIPMUPlugins == "" && existing.VIP != nil {
+				co.VIPMUPlugins = existing.VIP.MUPlugins
+			}
 		}
 	}
 	dir, _, _, err := a.planSite(co)
@@ -549,6 +560,18 @@ func (a *App) CloneSite(ctx context.Context, query string, o CreateOptions) (*Cr
 		o.HTTPS = &h
 	}
 	o.Multisite = s.Manifest.Multisite
+	if s.Manifest.IsVIP() {
+		o.VIP = true
+		if s.Manifest.VIP != nil {
+			o.VIPMUPlugins = s.Manifest.VIP.MUPlugins
+			if r := s.Manifest.VIP.Repo; r != "" && o.VIPRepo == "" {
+				if !filepath.IsAbs(r) {
+					r = filepath.Join(s.Path, r)
+				}
+				o.VIPRepo = r
+			}
+		}
+	}
 	dir, _, _, err := a.planSite(o)
 	if err != nil {
 		return nil, err

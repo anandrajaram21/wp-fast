@@ -36,7 +36,16 @@ type CreateOptions struct {
 	Adopt bool `json:"adopt,omitempty"`
 	// SQL is a dump to import after the database is created.
 	SQL string `json:"sql,omitempty"`
+	// VIP makes a WordPress VIP site (implied by VIPRepo and VIPMUPlugins).
+	VIP bool `json:"vip,omitempty"`
+	// VIPRepo is a VIP application repository whose themes, plugins, client-mu-plugins,
+	// vip-config, images, languages and private directories are linked into wp-content.
+	VIPRepo string `json:"vip_repo,omitempty"`
+	// VIPMUPlugins is the vip-go-mu-plugins-built branch, tag or commit (default master).
+	VIPMUPlugins string `json:"vip_mu_plugins,omitempty"`
 }
+
+func (o CreateOptions) wantsVIP() bool { return o.VIP || o.VIPRepo != "" || o.VIPMUPlugins != "" }
 
 // Credentials are the admin login of a newly installed site.
 type Credentials struct {
@@ -85,7 +94,7 @@ func (a *App) Create(ctx context.Context, o CreateOptions) (*CreateResult, error
 	} else if !errors.Is(err, os.ErrExist) {
 		return nil, err
 	}
-	entry, layoutErr := a.layoutSite(ctx, dir, m, o)
+	entry, layoutWarnings, layoutErr := a.layoutSite(ctx, dir, m, o)
 	if layoutErr != nil {
 		if createdDir {
 			_ = os.RemoveAll(dir)
@@ -100,7 +109,7 @@ func (a *App) Create(ctx context.Context, o CreateOptions) (*CreateResult, error
 		}
 		return nil, err
 	}
-	res := &CreateResult{}
+	res := &CreateResult{Warnings: layoutWarnings}
 	fail := func(err error) (*CreateResult, error) {
 		// Roll back registration and clean up newly created directories on failure.
 		_, _ = a.Daemon.StopSite(context.Background(), s.ID)
@@ -143,6 +152,9 @@ func (a *App) Create(ctx context.Context, o CreateOptions) (*CreateResult, error
 				return fail(ctx.Err())
 			}
 			creds := a.credentials(o)
+			if s.Manifest.IsVIP() && o.AdminUser == "" && creds.User == "admin" {
+				creds.User = vipAdminUser // VIP's mu-plugins forbid the login "admin"
+			}
 			if err := a.installWordPress(ctx, s, cli, o, creds); err != nil {
 				return fail(err)
 			}
@@ -266,6 +278,12 @@ func (a *App) planSite(o CreateOptions) (string, *site.Manifest, string, error) 
 		m.Database = spec
 	}
 
+	if o.wantsVIP() {
+		m.Platform = site.PlatformVIP
+	}
+	if m.IsVIP() && strings.EqualFold(o.AdminUser, "admin") {
+		return "", nil, "", errs.New(errs.InvalidInput, "WordPress VIP does not allow the username \"admin\"").WithHint("omit --admin-user to use %s, or pick another name", vipAdminUser)
+	}
 	if isReservedName(m.Name) {
 		return "", nil, "", errs.New(errs.InvalidInput, "%q is reserved", m.Name).WithHint("pick another name")
 	}
@@ -312,48 +330,66 @@ func validateVersions(m *site.Manifest) error {
 
 // layoutSite creates directories and files, copies WordPress core, writes wp-config and the
 // manifest, and registers the site.
-func (a *App) layoutSite(ctx context.Context, dir string, m *site.Manifest, o CreateOptions) (site.Entry, error) {
+func (a *App) layoutSite(ctx context.Context, dir string, m *site.Manifest, o CreateOptions) (site.Entry, []string, error) {
+	warnings, err := a.layoutFiles(ctx, dir, m, o)
+	if err != nil {
+		return site.Entry{}, warnings, err
+	}
+	entry, err := a.Registry.Add(ctx, site.Entry{Name: m.Name, Domain: m.Domain, Path: dir, CreatedAt: time.Now().UTC()}, a.Config.FirstDBPort)
+	return entry, warnings, err
+}
+
+func (a *App) layoutFiles(ctx context.Context, dir string, m *site.Manifest, o CreateOptions) ([]string, error) {
+	var warnings []string
 	webroot := filepath.Join(dir, m.WebRoot)
 	for _, d := range []string{dir, filepath.Join(dir, "conf", "php"), filepath.Join(dir, "conf", "mysql"), filepath.Join(dir, "logs")} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
-			return site.Entry{}, err
+			return nil, err
 		}
 	}
 	if !wp.IsInstalled(webroot) {
 		core, version, err := a.Runtimes.WordPress(ctx, o.WordPress)
 		if err != nil {
-			return site.Entry{}, err
+			return nil, err
 		}
 		a.Logf("copying WordPress %s", version)
 		empty, err := fsutil.IsDirEmpty(webroot)
 		if err != nil {
-			return site.Entry{}, errs.Wrap(err, errs.Internal, "check webroot %s", webroot)
+			return nil, errs.Wrap(err, errs.Internal, "check webroot %s", webroot)
 		}
 		if empty && (os.Remove(webroot) == nil || !fsutil.Exists(webroot)) {
 			if err := fsutil.CopyTree(core, webroot); err != nil {
-				return site.Entry{}, errs.Wrap(err, errs.Internal, "copy WordPress core")
+				return nil, errs.Wrap(err, errs.Internal, "copy WordPress core")
 			}
 		} else if err := fsutil.CopyTreeInto(core, webroot); err != nil {
-			return site.Entry{}, errs.Wrap(err, errs.Internal, "copy WordPress core")
+			return nil, errs.Wrap(err, errs.Internal, "copy WordPress core")
 		}
 	}
 	if cfgPath := wp.ConfigPath(webroot); cfgPath != "" {
 		if _, err := wp.PatchDBSettings(cfgPath); err != nil {
-			return site.Entry{}, errs.Wrap(err, errs.Internal, "update wp-config.php")
+			return nil, errs.Wrap(err, errs.Internal, "update wp-config.php")
 		}
 	} else if _, err := wp.WriteConfig(webroot, wp.ConfigOptions{TablePrefix: o.TablePrefix}); err != nil {
-		return site.Entry{}, err
+		return nil, err
+	}
+	if m.IsVIP() {
+		plan, err := a.planVIP(webroot, o.VIPRepo)
+		if err != nil {
+			return nil, err
+		}
+		w, err := a.applyVIP(ctx, dir, m, plan, o.VIPMUPlugins)
+		warnings = append(warnings, w...)
+		if err != nil {
+			return warnings, err
+		}
 	}
 	if err := wp.InstallMUPlugin(webroot); err != nil {
-		return site.Entry{}, err
+		return warnings, err
 	}
 	if err := writeSiteGitignore(dir); err != nil {
-		return site.Entry{}, err
+		return warnings, err
 	}
-	if err := site.WriteManifest(dir, m); err != nil {
-		return site.Entry{}, err
-	}
-	return a.Registry.Add(ctx, site.Entry{Name: m.Name, Domain: m.Domain, Path: dir, CreatedAt: time.Now().UTC()}, a.Config.FirstDBPort)
+	return warnings, site.WriteManifest(dir, m)
 }
 
 const siteGitignore = `# wpf machine-local state (database files) and logs
@@ -413,6 +449,12 @@ func (a *App) installWordPress(ctx context.Context, s *site.Site, cli wp.CLI, o 
 	}
 	if _, err := cli.Run(ctx, args...); err != nil {
 		return err
+	}
+	if s.Manifest.IsVIP() {
+		// VIP's mu-plugins can veto users (illegal_user_logins) while `wp core install` still succeeds.
+		if _, err := cli.Run(ctx, "user", "get", c.User, "--field=ID"); err != nil {
+			return errs.New(errs.ProcessFailed, "WordPress was installed but the admin user %q was not created", c.User).WithHint("pick another --admin-user; VIP's mu-plugins reject some logins")
+		}
 	}
 	if s.Manifest.Multisite != "" {
 		if err := wp.AddMultisiteConstants(wp.ConfigPath(s.WebRoot()), s.Manifest.Domain, s.Manifest.Multisite == site.MultisiteSubdomain); err != nil {

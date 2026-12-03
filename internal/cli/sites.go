@@ -26,6 +26,9 @@ func (f *createFlags) register(cmd *cobra.Command, full bool) {
 	fl.StringVar(&f.opts.PHP, "php", "", "PHP version: 8.1-8.5 or system (default from config)")
 	fl.StringVar(&f.opts.Database, "db", "", "database: mysql:8.0|8.4|9.7, mariadb:<version>, or <engine>:system")
 	fl.StringVar(&f.https, "https", "", "serve over HTTPS: on|off (default on)")
+	fl.BoolVar(&f.opts.VIP, "vip", false, "make a WordPress VIP site (VIP platform mu-plugins and wp-config)")
+	fl.StringVar(&f.opts.VIPRepo, "vip-repo", "", "link a VIP application repository's themes, plugins, client-mu-plugins, vip-config, ... into wp-content (implies --vip)")
+	fl.StringVar(&f.opts.VIPMUPlugins, "vip-mu-plugins", "", "vip-go-mu-plugins-built branch, tag or commit to pin (default master; implies --vip)")
 	if !full {
 		return
 	}
@@ -79,7 +82,8 @@ becomes the name). The site is served at https://<name>.local.`,
 		Example: `  wpf create shop
   wpf create ~/code/client-site --php 8.3 --db mariadb:system
   wpf create blog --blueprint starter
-  wpf create net --multisite subdirectory`,
+  wpf create net --multisite subdirectory
+  wpf create client --multisite subdirectory --vip-repo ~/code/client-vip-repo`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			a, err := e.app()
@@ -392,18 +396,28 @@ func deleteCmd(e *env) *cobra.Command {
 }
 
 func setCmd(e *env) *cobra.Command {
-	var php, domain, https, database string
+	var php, domain, https, database, vip, vipRepo, vipMU string
 	var aliases []string
 	cmd := &cobra.Command{
 		Use:   "set [site]",
-		Short: "Change a site's PHP version, domain, HTTPS or database engine",
+		Short: "Change a site's PHP version, domain, HTTPS, database engine or VIP mode",
 		Long: `Change a site's settings. URLs in the database are rewritten when the domain
 or HTTPS setting changes; changing the database engine/version migrates the data
-(the previous database files are kept as a backup in .wpf/).`,
+(the previous database files are kept as a backup in .wpf/).
+
+--vip on turns the site into a WordPress VIP site: VIP's platform mu-plugins replace
+wp-content/mu-plugins (an existing one is moved to mu-plugins.pre-vip), wp-config.php
+gets VIP's local constants, and multisites get VIP's sunrise.php. --vip-repo links a
+VIP repository's code into wp-content; wpf refuses if that would replace your files.
+--vip-mu-plugins re-pins VIP's mu-plugins (e.g. master for the newest commit).
+--vip off undoes all of it.`,
 		Example: `  wpf set --php 8.3
   wpf set shop --domain shop.test
   wpf set shop --https off
-  wpf set shop --db mariadb:system`,
+  wpf set shop --db mariadb:system
+  wpf set client --vip on --vip-repo ~/code/client-vip-repo
+  wpf set client --vip-mu-plugins master
+  wpf set client --vip off`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			a, err := e.app()
@@ -426,6 +440,15 @@ or HTTPS setting changes; changing the database engine/version migrates the data
 			if o.HTTPS, err = boolFlag("https", https, cmd.Flags().Changed("https")); err != nil {
 				return err
 			}
+			if o.VIP, err = boolFlag("vip", vip, cmd.Flags().Changed("vip")); err != nil {
+				return err
+			}
+			if cmd.Flags().Changed("vip-repo") {
+				o.VIPRepo = &vipRepo
+			}
+			if cmd.Flags().Changed("vip-mu-plugins") {
+				o.VIPMUPlugins = &vipMU
+			}
 			res, err := a.Set(cmd.Context(), e.siteArg(args), o)
 			if err != nil {
 				return err
@@ -439,6 +462,9 @@ or HTTPS setting changes; changing the database engine/version migrates the data
 	cmd.Flags().StringVar(&https, "https", "", "on|off")
 	cmd.Flags().StringVar(&database, "db", "", "database engine:version (migrates data)")
 	cmd.Flags().StringSliceVar(&aliases, "alias", nil, "extra domains that serve this site (repeatable)")
+	cmd.Flags().StringVar(&vip, "vip", "", "WordPress VIP mode: on|off")
+	cmd.Flags().StringVar(&vipRepo, "vip-repo", "", "link this VIP application repository into wp-content (implies --vip on)")
+	cmd.Flags().StringVar(&vipMU, "vip-mu-plugins", "", "re-pin VIP's mu-plugins to a branch, tag or commit, e.g. master (implies --vip on)")
 	return cmd
 }
 
