@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -86,7 +87,22 @@ func executeArgs(args []string, stdout, stderr io.Writer) int {
 		if origRunE != nil {
 			return origRunE(cmd, args)
 		}
+		if e.json {
+			return subcommandRequired(cmd)
+		}
 		return cmd.Help()
+	}
+
+	// Command groups (wpf db, wpf config, ...) aren't runnable, so cobra would print help
+	// text to stdout. With --json the caller needs a JSON error instead.
+	wantJSON := e.json || argsWantJSON(args)
+	if wantJSON {
+		if c, rest, ferr := root.Find(args); ferr == nil && c != root && !c.Runnable() && !hasHelpFlag(rest) {
+			out := &output.Printer{JSON: true, Out: stdout, Err: stderr}
+			err := subcommandRequired(c)
+			out.Error(err)
+			return errs.ExitCode(err)
+		}
 	}
 
 	cmd, err := root.ExecuteContextC(ctx)
@@ -98,13 +114,59 @@ func executeArgs(args []string, stdout, stderr io.Writer) int {
 		return exit.code
 	}
 	if e.out == nil {
-		e.out = &output.Printer{JSON: e.json, Quiet: e.quiet, Out: stdout, Err: stderr}
+		// Flag parsing failed before PersistentPreRun, so --json may not have been parsed
+		// (e.g. `wpf list --bogus --json`); honor it from the raw arguments.
+		e.out = &output.Printer{JSON: wantJSON, Quiet: e.quiet, Out: stdout, Err: stderr}
 	}
 	if !isStructured(err) && isUsageError(err) && cmd != nil {
 		err = errs.New(errs.Usage, "%s", err.Error()).WithHint("see `%s --help`", cmd.CommandPath())
 	}
 	e.out.Error(err)
 	return errs.ExitCode(err)
+}
+
+// argsWantJSON reports whether the raw arguments request JSON output. The last --json
+// flag before "--" wins, matching how the flag itself would be parsed.
+func argsWantJSON(args []string) bool {
+	want := false
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		switch {
+		case a == "--json":
+			want = true
+		case strings.HasPrefix(a, "--json="):
+			if v, err := strconv.ParseBool(strings.TrimPrefix(a, "--json=")); err == nil {
+				want = v
+			}
+		}
+	}
+	return want
+}
+
+func hasHelpFlag(args []string) bool {
+	for _, a := range args {
+		if a == "--" {
+			return false
+		}
+		if a == "-h" || a == "--help" {
+			return true
+		}
+	}
+	return false
+}
+
+// subcommandRequired is the usage error for a command group invoked without a subcommand.
+func subcommandRequired(c *cobra.Command) error {
+	var names []string
+	for _, sub := range c.Commands() {
+		if sub.IsAvailableCommand() {
+			names = append(names, sub.Name())
+		}
+	}
+	return errs.New(errs.Usage, "%s needs a subcommand", c.CommandPath()).
+		WithHint("one of: %s (see `%s --help` or `wpf schema --json`)", strings.Join(names, ", "), c.CommandPath())
 }
 
 // isUsageError recognizes cobra's argument and command validation errors.

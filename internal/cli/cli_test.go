@@ -156,3 +156,50 @@ func TestTruncateRunes(t *testing.T) {
 		t.Fatal("short string should not be truncated")
 	}
 }
+
+// --json must always yield one JSON document on stdout, even for command groups invoked
+// without a subcommand and when flag parsing fails before --json is reached.
+func TestJSONForGroupsAndEarlyFlagErrors(t *testing.T) {
+	for _, args := range [][]string{
+		{"--json"},
+		{"db", "--json"},
+		{"config", "--json"},
+		{"mail", "--json"},
+		{"list", "--bogus", "--json"},
+		{"bogus", "--json"},
+	} {
+		code, stdout, stderr := runCLI(t, args...)
+		var env struct {
+			Error struct {
+				Code string `json:"code"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(stdout), &env); err != nil || env.Error.Code != "usage" || code != 2 {
+			t.Errorf("%v: code=%d stdout=%q stderr=%q (json err %v)", args, code, stdout, stderr, err)
+		}
+	}
+	// Help that was asked for is still help, and groups stay plain text without --json.
+	if code, stdout, _ := runCLI(t, "db", "--help", "--json"); code != 0 || !strings.Contains(stdout, "Usage") {
+		t.Errorf("db --help --json: code=%d stdout=%q", code, stdout)
+	}
+	if code, stdout, _ := runCLI(t, "db"); code != 0 || !strings.Contains(stdout, "Usage") {
+		t.Errorf("db: code=%d stdout=%q", code, stdout)
+	}
+}
+
+func TestArgsWantJSON(t *testing.T) {
+	for _, c := range []struct {
+		args []string
+		want bool
+	}{
+		{[]string{"list"}, false},
+		{[]string{"list", "--json"}, true},
+		{[]string{"--json=false", "list"}, false},
+		{[]string{"--json", "--json=false"}, false},
+		{[]string{"wp", "--", "--json"}, false},
+	} {
+		if got := argsWantJSON(c.args); got != c.want {
+			t.Errorf("argsWantJSON(%v) = %v, want %v", c.args, got, c.want)
+		}
+	}
+}
