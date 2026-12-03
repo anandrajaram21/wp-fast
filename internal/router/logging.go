@@ -33,9 +33,14 @@ type recorder struct {
 }
 
 func (r *recorder) WriteHeader(code int) {
-	if !r.wroteHeader {
-		r.status, r.wroteHeader = code, true
+	if code >= 100 && code < 200 {
+		r.ResponseWriter.WriteHeader(code)
+		return
 	}
+	if r.wroteHeader {
+		return
+	}
+	r.status, r.wroteHeader = code, true
 	r.ResponseWriter.WriteHeader(code)
 }
 
@@ -55,7 +60,7 @@ func writeAccessLog(w io.Writer, r *http.Request, rec *recorder, start time.Time
 	if err != nil {
 		host = r.RemoteAddr
 	}
-	ref, ua := r.Referer(), r.UserAgent()
+	ref, ua := redactURI(r.Referer()), r.UserAgent()
 	if ref == "" {
 		ref = "-"
 	}
@@ -68,7 +73,7 @@ func writeAccessLog(w io.Writer, r *http.Request, rec *recorder, start time.Time
 		time.Since(start).Milliseconds())
 }
 
-var loginTokenRe = regexp.MustCompile(`(wpf_login=)[^&]+`)
+var loginTokenRe = regexp.MustCompile(`(wpf_login=)[^&#\s]+`)
 
 // redactURI hides one-time login tokens so they never land in log files.
 func redactURI(uri string) string { return loginTokenRe.ReplaceAllString(uri, "${1}REDACTED") }

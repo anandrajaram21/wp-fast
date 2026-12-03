@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"path"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/anandrajaram21/wp-fast/internal/errs"
 	"github.com/anandrajaram21/wp-fast/internal/fcgi"
+	"github.com/anandrajaram21/wp-fast/internal/hosts"
 )
 
 // Route maps hostnames to a WordPress site.
@@ -57,9 +59,8 @@ type Config struct {
 
 // Server is the router. Routes can be swapped at any time without locking.
 type Server struct {
-	cfg     Config
-	table   atomic.Pointer[table]
-	writers sync.Map // io.Writer -> *lockedWriter, so concurrent requests never interleave lines
+	cfg   Config
+	table atomic.Pointer[table]
 
 	mu        sync.Mutex
 	httpSrv   *http.Server
@@ -109,7 +110,7 @@ func (t *table) lookup(host string) *entry {
 		return e
 	}
 	for _, s := range t.suffix {
-		if strings.HasSuffix(host, s.suffix) {
+		if len(host) > len(s.suffix) && strings.HasSuffix(host, s.suffix) {
 			return s.e
 		}
 	}
@@ -119,6 +120,26 @@ func (t *table) lookup(host string) *entry {
 // SetRoutes atomically replaces the routing table.
 func (s *Server) SetRoutes(routes []Route, proxies []Proxy) {
 	t := &table{exact: map[string]*entry{}}
+	// Deduplicate lockedWriters only within the active routing table so closed log files
+	// are garbage-collected instead of accumulating across site restarts.
+	locked := map[io.Writer]*lockedWriter{}
+	wrap := func(w io.Writer) io.Writer {
+		if w == nil {
+			return nil
+		}
+		if lw, ok := w.(*lockedWriter); ok {
+			return lw
+		}
+		if !isComparable(w) {
+			return &lockedWriter{w: w}
+		}
+		if lw, ok := locked[w]; ok {
+			return lw
+		}
+		lw := &lockedWriter{w: w}
+		locked[w] = lw
+		return lw
+	}
 	for i := range routes {
 		r := routes[i]
 		r.Hosts = append([]string(nil), r.Hosts...)
@@ -126,8 +147,8 @@ func (s *Server) SetRoutes(routes []Route, proxies []Proxy) {
 			route:  &r,
 			https:  r.HTTPS,
 			client: &fcgi.Client{Network: "unix", Address: r.FPMSocket, DialTimeout: 3 * time.Second},
-			access: s.locked(r.AccessLog),
-			errlog: s.locked(r.ErrorLog),
+			access: wrap(r.AccessLog),
+			errlog: wrap(r.ErrorLog),
 		}
 		for _, h := range r.Hosts {
 			h = normalizeHost(h)
@@ -137,6 +158,8 @@ func (s *Server) SetRoutes(routes []Route, proxies []Proxy) {
 			}
 		}
 	}
+	proxyTransport := http.DefaultTransport.(*http.Transport).Clone()
+	proxyTransport.ResponseHeaderTimeout = 30 * time.Second
 	for _, p := range proxies {
 		target, err := url.Parse(p.Target)
 		if err != nil {
@@ -144,9 +167,14 @@ func (s *Server) SetRoutes(routes []Route, proxies []Proxy) {
 			continue
 		}
 		rp := &httputil.ReverseProxy{
+			Transport: proxyTransport,
 			Rewrite: func(pr *httputil.ProxyRequest) {
 				pr.SetURL(target)
 				pr.SetXForwarded()
+			},
+			ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+				s.cfg.Logf("router: proxy %s failed: %v", p.Target, err)
+				http.Error(w, "upstream service unavailable", http.StatusBadGateway)
 			},
 			ErrorLog: log.New(logWriter(s.cfg.Logf), "proxy: ", 0),
 		}
@@ -198,7 +226,9 @@ func (s *Server) serveSite(w http.ResponseWriter, r *http.Request, e *entry, hos
 	case kindNotFound:
 		pageNotFound(w)
 	case kindRedirectSlash:
-		loc := r.URL.EscapedPath() + "/"
+		// Normalize leading slashes so "//wp-admin" never becomes a protocol-relative open redirect.
+		clean := "/" + strings.TrimLeft(path.Clean(r.URL.EscapedPath()), "/")
+		loc := strings.TrimSuffix(clean, "/") + "/"
 		if r.URL.RawQuery != "" {
 			loc += "?" + r.URL.RawQuery
 		}
@@ -295,19 +325,26 @@ func (s *Server) listen(addr string) (net.Listener, error) {
 	return ln, nil
 }
 
-// Shutdown gracefully stops both listeners.
+// Shutdown gracefully stops both listeners concurrently.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	var errList []error
-	for _, srv := range []*http.Server{s.httpSrv, s.httpsSrv} {
-		if srv != nil {
-			if err := srv.Shutdown(ctx); err != nil {
-				errList = append(errList, err)
-			}
-		}
-	}
+	srvs := []*http.Server{s.httpSrv, s.httpsSrv}
 	s.httpSrv, s.httpsSrv, s.listeners = nil, nil, nil
+	s.mu.Unlock()
+
+	var wg sync.WaitGroup
+	errList := make([]error, len(srvs))
+	for i, srv := range srvs {
+		if srv == nil {
+			continue
+		}
+		wg.Add(1)
+		go func(idx int, server *http.Server) {
+			defer wg.Done()
+			errList[idx] = server.Shutdown(ctx)
+		}(i, srv)
+	}
+	wg.Wait()
 	return errors.Join(errList...)
 }
 
@@ -316,6 +353,9 @@ func (s *Server) getCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, e
 	if host == "" {
 		return nil, errors.New("router: client sent no SNI server name")
 	}
+	if !hosts.ValidHostname(host) {
+		return nil, fmt.Errorf("router: invalid SNI host %q", host)
+	}
 	if s.table.Load().lookup(host) == nil {
 		return nil, fmt.Errorf("router: no site for %q", host)
 	}
@@ -323,18 +363,6 @@ func (s *Server) getCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, e
 		return nil, errors.New("router: TLS is not configured")
 	}
 	return s.cfg.Issue(host)
-}
-
-// locked returns a mutex-guarded writer shared by every route using the same w.
-func (s *Server) locked(w io.Writer) io.Writer {
-	if w == nil {
-		return nil
-	}
-	if !isComparable(w) {
-		return &lockedWriter{w: w}
-	}
-	v, _ := s.writers.LoadOrStore(w, &lockedWriter{w: w})
-	return v.(*lockedWriter)
 }
 
 func normalizeHost(h string) string {
@@ -348,7 +376,11 @@ func requestURI(r *http.Request) string {
 	if r.RequestURI != "" && r.RequestURI[0] == '/' {
 		return r.RequestURI
 	}
-	return r.URL.RequestURI()
+	u := r.URL.RequestURI()
+	if u == "" || u[0] != '/' {
+		return "/" + u
+	}
+	return u
 }
 
 // logWriter adapts Logf to an io.Writer for log.Logger.

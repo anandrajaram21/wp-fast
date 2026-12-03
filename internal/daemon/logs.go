@@ -23,6 +23,12 @@ func (l *logFiles) open(id, access, errorLog string) (io.Writer, io.Writer) {
 	}
 	a, b := openAppend(access), openAppend(errorLog)
 	if a == nil || b == nil {
+		if a != nil {
+			_ = a.Close()
+		}
+		if b != nil {
+			_ = b.Close()
+		}
 		return nil, nil
 	}
 	l.files[id] = [2]*os.File{a, b}

@@ -29,7 +29,7 @@ type resolution struct {
 
 var (
 	msContentRe = regexp.MustCompile(`^/[_0-9a-zA-Z-]+/(wp-(content|admin|includes).*)`)
-	msPHPRe     = regexp.MustCompile(`^/[_0-9a-zA-Z-]+/(.*\.php)$`)
+	msPHPRe     = regexp.MustCompile(`(?i)^/[_0-9a-zA-Z-]+/(.*\.php(?:/.*)?)$`)
 )
 
 // resolve decides how to serve urlPath (already percent-decoded) from docRoot. It mirrors
@@ -85,6 +85,9 @@ func resolve(docRoot, urlPath, multisite string) resolution {
 			return resolution{Kind: kindStatic, File: file}
 		}
 	case err == nil && info.Mode().IsRegular() && !trailingSlash:
+		if real, rerr := filepath.EvalSymlinks(full); rerr == nil && forbidden("/"+filepath.Base(real)) {
+			return resolution{Kind: kindForbidden}
+		}
 		if isPHP(p) {
 			return resolution{Kind: kindPHP, File: full, ScriptName: p}
 		}

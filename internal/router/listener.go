@@ -26,6 +26,9 @@ func (l loopbackListener) Accept() (net.Conn, error) {
 }
 
 func isLoopback(addr net.Addr) bool {
+	if addr == nil {
+		return false
+	}
 	switch a := addr.(type) {
 	case *net.TCPAddr:
 		return a.IP.IsLoopback()

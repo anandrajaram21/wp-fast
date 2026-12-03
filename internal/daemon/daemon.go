@@ -46,10 +46,12 @@ type Daemon struct {
 	exe    string
 	exeMod int64
 
-	mu      sync.Mutex      // guards desired, errors and route updates
-	desired map[string]bool // site ids that should be running
-	errors  map[string]string
-	logs    *logFiles
+	mu        sync.Mutex      // guards desired, starting, errors and route updates
+	desired   map[string]bool // site ids that should be running
+	starting  map[string]int  // site ids currently in startSite (protects Mailpit from premature stop)
+	errors    map[string]string
+	logs      *logFiles
+	mailpitMu sync.Mutex // serializes Mailpit start/stop without holding d.mu
 
 	siteMu    sync.Mutex             // guards siteLocks
 	siteLocks map[string]*sync.Mutex // serializes lifecycle operations per site
@@ -69,7 +71,9 @@ func Run(ctx context.Context, p paths.Paths) (err error) {
 		return err
 	}
 	_ = os.Remove(startupErrorPath(p))
-	lock, err := fsutil.AcquireLock(ctxTimeout(ctx, 2*time.Second), filepath.Join(p.Locks(), "daemon.lock"))
+	lockCtx, cancelLock := context.WithTimeout(ctx, 2*time.Second)
+	lock, err := fsutil.AcquireLock(lockCtx, filepath.Join(p.Locks(), "daemon.lock"))
+	cancelLock()
 	if err != nil {
 		return errs.New(errs.Conflict, "another wpf daemon is already running")
 	}
@@ -89,6 +93,7 @@ func Run(ctx context.Context, p paths.Paths) (err error) {
 		logger:    logger,
 		started:   time.Now(),
 		desired:   map[string]bool{},
+		starting:  map[string]int{},
 		errors:    map[string]string{},
 		siteLocks: map[string]*sync.Mutex{},
 		logs:      newLogFiles(),
@@ -131,15 +136,37 @@ func Run(ctx context.Context, p paths.Paths) (err error) {
 		return fmt.Errorf("listen on %s: %w", sock, err)
 	}
 	_ = os.Chmod(sock, 0o600)
-	api := &http.Server{Handler: d.api(), ReadHeaderTimeout: 5 * time.Second}
-	go func() { _ = api.Serve(ln) }()
-	_ = os.WriteFile(p.DaemonPID(), []byte(fmt.Sprintf("%d\n", os.Getpid())), 0o644)
+
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+
+	api := &http.Server{
+		Handler:           d.api(),
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return runCtx },
+	}
+	apiErr := make(chan error, 1)
+	go func() {
+		if serveErr := api.Serve(ln); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			apiErr <- serveErr
+		}
+	}()
+	if err := fsutil.WriteFileAtomic(p.DaemonPID(), []byte(fmt.Sprintf("%d\n", os.Getpid())), 0o644); err != nil {
+		logger.Printf("write daemon pid: %v", err)
+	}
 	logger.Printf("started %s (pid %d), http :%d, https :%d", buildinfo.String(), os.Getpid(), cfg.HTTPPort, cfg.HTTPSPort)
 
-	go d.restore()
+	var restoreWG sync.WaitGroup
+	restoreWG.Add(1)
+	go func() {
+		defer restoreWG.Done()
+		d.restore(runCtx)
+	}()
 
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigs)
 	select {
 	case <-ctx.Done():
 		d.keepState = true
@@ -147,15 +174,32 @@ func Run(ctx context.Context, p paths.Paths) (err error) {
 		d.keepState = true // OS shutdown / launchd stop: bring sites back next time
 	case keep := <-d.shutdown:
 		d.keepState = keep
+	case serveErr := <-apiErr:
+		logger.Printf("api listener failed: %v", serveErr)
+		d.keepState = true
 	}
 
 	logger.Printf("shutting down")
-	// Give in-flight HTTP requests a short grace period, then stop processes with their own
-	// budget so slow requests can never force a SIGKILL of a database server.
-	httpCtx, cancelHTTP := context.WithTimeout(context.Background(), 5*time.Second)
-	_ = api.Shutdown(httpCtx)
-	_ = d.router.Shutdown(httpCtx)
-	cancelHTTP()
+	// Cancel background restores and in-flight API handlers before draining servers and
+	// stopping supervised processes, so nothing can spawn new processes after StopPrefix.
+	cancelRun()
+	var drainWG sync.WaitGroup
+	drainWG.Add(2)
+	go func() {
+		defer drainWG.Done()
+		c, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = api.Shutdown(c)
+	}()
+	go func() {
+		defer drainWG.Done()
+		c, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = d.router.Shutdown(c)
+	}()
+	drainWG.Wait()
+	restoreWG.Wait()
+
 	d.sup.StopPrefix(context.Background(), "")
 	if !d.keepState {
 		d.mu.Lock()
@@ -169,29 +213,35 @@ func Run(ctx context.Context, p paths.Paths) (err error) {
 	return nil
 }
 
-func ctxTimeout(parent context.Context, d time.Duration) context.Context {
-	ctx, cancel := context.WithTimeout(parent, d)
-	go func() { <-ctx.Done(); cancel() }()
-	return ctx
-}
-
 // cleanupStale kills processes left behind by a daemon that crashed or was killed.
 func (d *Daemon) cleanupStale() {
-	supervisor.KillStale(filepath.Join(d.paths.Run(), "mailpit.pid"), "mailpit")
+	var wg sync.WaitGroup
+	kill := func(pidFile string, exeBases ...string) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			supervisor.KillStale(pidFile, exeBases...)
+		}()
+	}
+	kill(filepath.Join(d.paths.Run(), "mailpit.pid"), "mailpit")
 	entries, _ := os.ReadDir(d.paths.Run())
 	for _, e := range entries {
 		if !e.IsDir() {
 			continue
 		}
 		dir := filepath.Join(d.paths.Run(), e.Name())
-		supervisor.KillStale(filepath.Join(dir, "php-fpm.pid"), "php-fpm")
-		supervisor.KillStale(filepath.Join(dir, "mysqld.pid"), "mysqld", "mariadbd")
+		kill(filepath.Join(dir, "php-fpm.pid"), "php-fpm")
+		kill(filepath.Join(dir, "mysqld.pid"), "mysqld", "mariadbd")
 	}
+	wg.Wait()
 }
 
-func (d *Daemon) restore() {
+func (d *Daemon) restore(ctx context.Context) {
 	var st persistedState
 	if err := fsutil.ReadJSON(d.paths.DaemonState(), &st); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			d.logger.Printf("read state: %v", err)
+		}
 		return
 	}
 	var wg sync.WaitGroup
@@ -199,7 +249,7 @@ func (d *Daemon) restore() {
 		wg.Add(1)
 		go func(id string) {
 			defer wg.Done()
-			if _, err := d.startSite(context.Background(), id); err != nil {
+			if _, err := d.startSite(ctx, id); err != nil && !errs.Is(err, errs.Cancelled) {
 				d.logger.Printf("restore site %s: %v", id, err)
 			}
 		}(id)
@@ -249,6 +299,8 @@ func (d *Daemon) loadSite(id string) (*site.Site, error) {
 func MailpitHost(cfg config.Config) string { return "mailpit." + cfg.TLD }
 
 func (d *Daemon) ensureMailpit(ctx context.Context) error {
+	d.mailpitMu.Lock()
+	defer d.mailpitMu.Unlock()
 	bin, err := d.rt.Mailpit(ctx)
 	if err != nil {
 		return err
@@ -256,13 +308,41 @@ func (d *Daemon) ensureMailpit(ctx context.Context) error {
 	return d.sup.Start(ctx, services.MailpitSpec(d.paths, bin, d.cfg.MailSMTPPort, d.cfg.MailHTTPPort))
 }
 
+func (d *Daemon) maybeStopMailpit(ctx context.Context) {
+	d.mailpitMu.Lock()
+	defer d.mailpitMu.Unlock()
+	d.mu.Lock()
+	shouldStop := !d.anyDesired() && len(d.starting) == 0
+	d.mu.Unlock()
+	if shouldStop {
+		_ = d.sup.Stop(ctx, services.MailpitName)
+	}
+}
+
 func (d *Daemon) startSite(ctx context.Context, id string) (SiteStatus, error) {
 	unlock := d.lockSite(id)
 	defer unlock()
+	return d.startSiteUnderLock(ctx, id)
+}
+
+func (d *Daemon) startSiteUnderLock(ctx context.Context, id string) (SiteStatus, error) {
 	s, err := d.loadSite(id)
 	if err != nil {
 		return SiteStatus{}, err
 	}
+	d.mu.Lock()
+	d.starting[id]++
+	d.mu.Unlock()
+	defer func() {
+		d.mu.Lock()
+		if d.starting[id] <= 1 {
+			delete(d.starting, id)
+		} else {
+			d.starting[id]--
+		}
+		d.mu.Unlock()
+	}()
+
 	err = d.startSiteLocked(ctx, s)
 	if err != nil {
 		d.sup.StopPrefix(context.Background(), id+"/")
@@ -325,12 +405,41 @@ func (d *Daemon) startSiteLocked(ctx context.Context, s *site.Site) error {
 	go func() { defer wg.Done(); dbErr = d.sup.Start(ctx, services.MySQLSpec(l, dbOpts)) }()
 	go func() { defer wg.Done(); phpErr = d.sup.Start(ctx, services.FPMSpec(l, phpOpts)) }()
 	wg.Wait()
-	return errors.Join(dbErr, phpErr)
+	return combineStartErrors(dbErr, phpErr)
+}
+
+func combineStartErrors(dbErr, phpErr error) error {
+	switch {
+	case dbErr == nil && phpErr == nil:
+		return nil
+	case dbErr == nil:
+		return phpErr
+	case phpErr == nil:
+		return dbErr
+	default:
+		de, pe := errs.As(dbErr), errs.As(phpErr)
+		combined := errs.New(de.Code, "%s; %s", de.Message, pe.Message)
+		switch {
+		case de.Hint != "" && pe.Hint != "":
+			combined = combined.WithHint("%s\n\n%s", de.Hint, pe.Hint)
+		case de.Hint != "":
+			combined = combined.WithHint("%s", de.Hint)
+		case pe.Hint != "":
+			combined = combined.WithHint("%s", pe.Hint)
+		}
+		return combined
+	}
 }
 
 func (d *Daemon) stopSite(ctx context.Context, id string) (SiteStatus, error) {
 	unlock := d.lockSite(id)
 	defer unlock()
+	st := d.stopSiteUnderLock(ctx, id)
+	d.maybeStopMailpit(ctx)
+	return st, nil
+}
+
+func (d *Daemon) stopSiteUnderLock(ctx context.Context, id string) SiteStatus {
 	name := id
 	if s, err := d.loadSite(id); err == nil {
 		name = s.Name
@@ -343,10 +452,15 @@ func (d *Daemon) stopSite(ctx context.Context, id string) (SiteStatus, error) {
 	d.saveState()
 	d.refreshRoutes()
 	d.logs.close(id)
-	if !d.anyDesired() {
-		_ = d.sup.Stop(ctx, services.MailpitName)
-	}
-	return d.siteStatus(id, name), nil
+	return d.siteStatus(id, name)
+}
+
+func (d *Daemon) restartSite(ctx context.Context, id string) (SiteStatus, error) {
+	unlock := d.lockSite(id)
+	defer unlock()
+	// Hold the site lock across stop+start without tearing down Mailpit in between.
+	d.stopSiteUnderLock(context.Background(), id)
+	return d.startSiteUnderLock(ctx, id)
 }
 
 func (d *Daemon) anyDesired() bool { return len(d.desired) > 0 }

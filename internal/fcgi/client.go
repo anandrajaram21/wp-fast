@@ -26,11 +26,15 @@ type Client struct {
 	DialTimeout time.Duration // defaults to 5s
 }
 
+// maxHeaderBytes caps the CGI response header block to prevent unbounded buffering.
+const maxHeaderBytes = 1 << 20 // 1 MiB
+
 // Request is a single FastCGI request.
 type Request struct {
-	Params map[string]string
-	Body   io.Reader // may be nil
-	Stderr io.Writer // may be nil; receives the application's stderr stream
+	Params    map[string]string
+	Body      io.Reader // may be nil
+	AbortBody func()    // optional; called on Close to unblock a stalled Body.Read
+	Stderr    io.Writer // may be nil; receives the application's stderr stream
 }
 
 // Response is the parsed CGI response. Body streams the application's output and must be
@@ -53,8 +57,13 @@ func (c *Client) Do(ctx context.Context, req *Request) (*Response, error) {
 		return nil, fmt.Errorf("fcgi: dial %s: %w", c.Address, err)
 	}
 
-	x := &exchange{conn: conn}
-	x.stopCancel = context.AfterFunc(ctx, func() { _ = conn.Close() })
+	x := &exchange{conn: conn, abortBody: req.AbortBody}
+	x.stopCancel = context.AfterFunc(ctx, func() {
+		if x.abortBody != nil {
+			x.abortBody()
+		}
+		_ = conn.Close()
+	})
 	pr, pw := io.Pipe()
 	x.pr = pr
 
@@ -62,7 +71,8 @@ func (c *Client) Do(ctx context.Context, req *Request) (*Response, error) {
 	go x.write(req)
 	go x.read(pw, req.Stderr)
 
-	br := bufio.NewReaderSize(pr, 32*1024)
+	lr := &headLimitReader{r: pr, remaining: maxHeaderBytes}
+	br := bufio.NewReaderSize(lr, 32*1024)
 	mh, err := textproto.NewReader(br).ReadMIMEHeader()
 	if err != nil {
 		_ = x.Close()
@@ -71,6 +81,7 @@ func (c *Client) Do(ctx context.Context, req *Request) (*Response, error) {
 		}
 		return nil, fmt.Errorf("%w: %w", ErrBadResponse, err)
 	}
+	lr.unlimited = true
 	status, hdr, err := parseHead(http.Header(mh))
 	if err != nil {
 		_ = x.Close()
@@ -80,12 +91,35 @@ func (c *Client) Do(ctx context.Context, req *Request) (*Response, error) {
 	return &Response{Status: status, Header: hdr, Body: x}, nil
 }
 
+// headLimitReader bounds bytes read during CGI header parsing, then becomes transparent
+// once headers have been parsed so buffered bytes remain intact in bufio.Reader.
+type headLimitReader struct {
+	r         io.Reader
+	remaining int64
+	unlimited bool
+}
+
+func (l *headLimitReader) Read(p []byte) (int, error) {
+	if l.unlimited {
+		return l.r.Read(p)
+	}
+	if l.remaining <= 0 {
+		return 0, fmt.Errorf("%w: CGI response headers exceed %d bytes", ErrBadResponse, maxHeaderBytes)
+	}
+	if int64(len(p)) > l.remaining {
+		p = p[:l.remaining]
+	}
+	n, err := l.r.Read(p)
+	l.remaining -= int64(n)
+	return n, err
+}
+
 // parseHead derives the HTTP status from CGI headers and strips the Status header.
 func parseHead(h http.Header) (int, http.Header, error) {
 	status := http.StatusOK
 	if s := h.Get("Status"); s != "" {
 		code, err := strconv.Atoi(strings.TrimSpace(strings.SplitN(strings.TrimSpace(s), " ", 2)[0]))
-		if err != nil || code < 100 || code > 999 {
+		if err != nil || code < 200 || code > 599 {
 			return 0, nil, fmt.Errorf("%w: invalid Status header %q", ErrBadResponse, s)
 		}
 		status = code
@@ -101,6 +135,7 @@ type exchange struct {
 	conn       net.Conn
 	pr         *io.PipeReader
 	body       *bufio.Reader
+	abortBody  func()
 	stopCancel func() bool
 	wg         sync.WaitGroup
 	closeOnce  sync.Once
@@ -113,6 +148,9 @@ func (x *exchange) Read(p []byte) (int, error) { return x.body.Read(p) }
 func (x *exchange) Close() error {
 	x.closeOnce.Do(func() {
 		x.stopCancel()
+		if x.abortBody != nil {
+			x.abortBody()
+		}
 		_ = x.pr.Close()
 		_ = x.conn.Close()
 		x.wg.Wait()
@@ -125,44 +163,47 @@ func (x *exchange) Close() error {
 func (x *exchange) write(req *Request) {
 	defer x.wg.Done()
 	w := bufio.NewWriterSize(x.conn, maxContent+headerLen+8)
-	err := writeBeginRequest(w)
-	if err == nil {
-		err = writeStream(w, typeParams, encodeParams(req.Params))
+	connErr := writeBeginRequest(w)
+	if connErr == nil {
+		connErr = writeStream(w, typeParams, encodeParams(req.Params))
 	}
-	if err == nil {
-		err = writeRecord(w, typeParams, nil)
+	if connErr == nil {
+		connErr = writeRecord(w, typeParams, nil)
 	}
-	if err == nil && req.Body != nil {
+	// Flush BEGIN_REQUEST and PARAMS immediately so PHP can start before slow upload bodies arrive.
+	if connErr == nil {
+		connErr = w.Flush()
+	}
+	var bodyErr error
+	if connErr == nil && req.Body != nil {
 		buf := make([]byte, 32*1024)
-		for err == nil {
+		for connErr == nil {
 			n, rerr := req.Body.Read(buf)
 			if n > 0 {
-				err = writeRecord(w, typeStdin, buf[:n])
-				if err == nil {
-					err = w.Flush()
+				connErr = writeRecord(w, typeStdin, buf[:n])
+				if connErr == nil {
+					connErr = w.Flush()
 				}
 			}
 			if rerr == io.EOF {
 				break
 			}
-			if rerr != nil && err == nil {
-				err = rerr
+			if rerr != nil {
+				bodyErr = rerr
+				break
 			}
 		}
 	}
-	if err == nil {
-		err = writeRecord(w, typeStdin, nil)
+	if connErr == nil && bodyErr == nil {
+		connErr = writeRecord(w, typeStdin, nil)
 	}
-	if err == nil {
-		err = w.Flush()
+	if connErr == nil && bodyErr == nil {
+		_ = w.Flush()
 	}
-	if err != nil {
-		// The server may legitimately finish (and close) before reading all input; the
-		// reader reports any real failure. Closing unblocks it if the server hangs.
-		var opErr *net.OpError
-		if !errors.As(err, &opErr) {
-			_ = x.conn.Close()
-		}
+	if bodyErr != nil {
+		// Client body failed before EOF: close the FastCGI socket so PHP-FPM does not
+		// hang waiting for the remaining CONTENT_LENGTH bytes.
+		_ = x.conn.Close()
 	}
 }
 
@@ -180,6 +221,9 @@ func (x *exchange) read(pw *io.PipeWriter, stderr io.Writer) {
 			_ = pw.CloseWithError(fmt.Errorf("fcgi: read: %w", err))
 			return
 		}
+		if h.RequestID != requestID {
+			continue
+		}
 		switch h.Type {
 		case typeStdout:
 			if len(content) > 0 {
@@ -192,7 +236,11 @@ func (x *exchange) read(pw *io.PipeWriter, stderr io.Writer) {
 				_, _ = stderr.Write(content)
 			}
 		case typeEndRequest:
-			if len(content) >= 5 && content[4] != 0 {
+			if len(content) != 8 {
+				_ = pw.CloseWithError(fmt.Errorf("%w: truncated END_REQUEST (%d bytes)", ErrBadResponse, len(content)))
+				return
+			}
+			if content[4] != 0 {
 				_ = pw.CloseWithError(fmt.Errorf("fcgi: request ended with protocol status %d (app status %d)",
 					content[4], binary.BigEndian.Uint32(content[:4])))
 				return

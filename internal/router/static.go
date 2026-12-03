@@ -15,7 +15,7 @@ func serveStatic(w http.ResponseWriter, r *http.Request, file string) {
 	}
 	defer func() { _ = f.Close() }()
 	info, err := f.Stat()
-	if err != nil || info.IsDir() {
+	if err != nil || !info.Mode().IsRegular() {
 		pageNotFound(w)
 		return
 	}

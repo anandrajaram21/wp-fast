@@ -53,8 +53,28 @@ type proc struct {
 	cmd      *exec.Cmd
 	state    State
 	stopping bool
+	stopCh   chan struct{} // closed once when stopping becomes true
+	ready    chan struct{} // open while starting; closed on ready/fail/stop
+	readyErr error
 	exited   chan struct{}
 	restarts []time.Time
+}
+
+func (p *proc) markStopping() {
+	if !p.stopping {
+		p.stopping = true
+		if p.stopCh != nil {
+			close(p.stopCh)
+		}
+	}
+}
+
+func (p *proc) finishReady(err error) {
+	if p.ready != nil {
+		p.readyErr = err
+		close(p.ready)
+		p.ready = nil
+	}
 }
 
 // Supervisor owns a set of processes.
@@ -72,52 +92,96 @@ func New(logf output.Logf) *Supervisor {
 	return &Supervisor{procs: map[string]*proc{}, logf: logf}
 }
 
-// Start launches the process and blocks until it is ready. Starting a running process is a no-op.
+// Start launches the process and blocks until it is ready. Starting a running process is a no-op;
+// concurrent callers for a starting process wait for the same startup attempt to finish.
 func (s *Supervisor) Start(ctx context.Context, spec Spec) error {
 	s.mu.Lock()
 	if old, ok := s.procs[spec.Name]; ok {
 		old.mu.Lock()
 		st := old.state
+		readyCh := old.ready
 		if st != StateRunning && st != StateStarting {
-			old.stopping = true // the replaced record must never relaunch
+			old.markStopping() // the replaced record must never relaunch
 		}
 		old.mu.Unlock()
-		if st == StateRunning || st == StateStarting {
+		if st == StateRunning {
 			s.mu.Unlock()
 			return nil
 		}
+		if st == StateStarting && readyCh != nil {
+			s.mu.Unlock()
+			select {
+			case <-readyCh:
+				old.mu.Lock()
+				err := old.readyErr
+				old.mu.Unlock()
+				return err
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
 	}
 	// Mark the new record as starting while still holding s.mu, so concurrent Start calls
-	// for the same name see it and don't launch (and orphan) a duplicate process.
-	p := &proc{spec: spec, state: StateStarting}
+	// for the same name wait on it instead of launching (and orphaning) a duplicate process.
+	p := &proc{
+		spec:   spec,
+		state:  StateStarting,
+		stopCh: make(chan struct{}),
+		ready:  make(chan struct{}),
+	}
 	s.procs[spec.Name] = p
 	s.mu.Unlock()
 
 	if err := s.launch(p); err != nil {
 		p.mu.Lock()
-		p.state = StateFailed
+		if p.stopping {
+			p.state = StateStopped
+		} else {
+			p.state = StateFailed
+		}
+		p.finishReady(err)
 		p.mu.Unlock()
 		return err
 	}
 	if err := waitReady(ctx, p); err != nil {
-		_ = s.Stop(context.Background(), spec.Name)
 		p.mu.Lock()
-		p.state = StateFailed
+		wasStopping := p.stopping
 		p.mu.Unlock()
-		return errs.Wrap(err, errs.ProcessFailed, "%s did not become ready", spec.Name).WithHint("log tail (%s):\n%s", spec.LogPath, Tail(spec.LogPath, 15))
+		_ = s.stopProc(context.Background(), p)
+		var resErr error
+		p.mu.Lock()
+		if wasStopping {
+			p.state = StateStopped
+			resErr = errs.Wrap(err, errs.Cancelled, "%s stopped during startup", spec.Name)
+		} else {
+			p.state = StateFailed
+			resErr = errs.Wrap(err, errs.ProcessFailed, "%s did not become ready", spec.Name).WithHint("log tail (%s):\n%s", spec.LogPath, Tail(spec.LogPath, 15))
+		}
+		p.finishReady(resErr)
+		p.mu.Unlock()
+		return resErr
 	}
 	p.mu.Lock()
-	if p.state == StateStarting {
+	defer p.mu.Unlock()
+	if p.state == StateStarting && !p.stopping {
 		p.state = StateRunning
+		p.finishReady(nil)
+		return nil
 	}
-	p.mu.Unlock()
-	return nil
+	err := errs.New(errs.Cancelled, "%s was stopped", spec.Name)
+	p.finishReady(err)
+	return err
 }
 
 func (s *Supervisor) launch(p *proc) error {
 	spec := p.spec
 	if err := os.MkdirAll(filepath.Dir(spec.LogPath), 0o755); err != nil {
 		return err
+	}
+	if spec.PIDFile != "" {
+		if err := os.MkdirAll(filepath.Dir(spec.PIDFile), 0o755); err != nil {
+			return err
+		}
 	}
 	logFile, err := os.OpenFile(spec.LogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
@@ -142,6 +206,8 @@ func (s *Supervisor) launch(p *proc) error {
 		logFile.Close()
 		return errs.Wrap(err, errs.ProcessFailed, "start %s", spec.Name)
 	}
+	// The child now holds its own descriptor for logFile; close the parent copy immediately.
+	_ = logFile.Close()
 	exited := make(chan struct{})
 	p.cmd, p.state, p.exited = cmd, StateStarting, exited
 	p.mu.Unlock()
@@ -151,7 +217,6 @@ func (s *Supervisor) launch(p *proc) error {
 
 	go func() {
 		err := cmd.Wait()
-		logFile.Close()
 		if spec.PIDFile != "" {
 			_ = os.Remove(spec.PIDFile)
 		}
@@ -176,6 +241,7 @@ func (s *Supervisor) onExit(p *proc, cmd *exec.Cmd, err error) {
 	}
 	if p.stopping {
 		p.state = StateStopped
+		p.finishReady(errs.New(errs.Cancelled, "%s was stopped", p.spec.Name))
 		p.mu.Unlock()
 		return
 	}
@@ -197,14 +263,23 @@ func (s *Supervisor) onExit(p *proc, cmd *exec.Cmd, err error) {
 	p.restarts = append(p.restarts, now)
 	delay := time.Duration(1<<len(recent)) * time.Second
 	p.state = StateStarting
+	p.ready = make(chan struct{})
+	stopCh := p.stopCh
 	p.mu.Unlock()
 
 	s.logf("%s exited unexpectedly (%v); restarting in %s", p.spec.Name, err, delay)
-	time.Sleep(delay)
+	timer := time.NewTimer(delay)
+	select {
+	case <-stopCh:
+		timer.Stop()
+	case <-timer.C:
+	}
+
 	p.mu.Lock()
 	cancelled := p.stopping || p.cmd != cmd
 	if p.stopping && p.cmd == cmd {
 		p.state = StateStopped
+		p.finishReady(errs.New(errs.Cancelled, "%s was stopped", p.spec.Name))
 	}
 	p.mu.Unlock()
 	if cancelled {
@@ -212,24 +287,47 @@ func (s *Supervisor) onExit(p *proc, cmd *exec.Cmd, err error) {
 	}
 	if err := s.launch(p); err != nil {
 		p.mu.Lock()
-		if errs.Is(err, errs.Cancelled) {
+		if errs.Is(err, errs.Cancelled) || p.stopping {
 			p.state = StateStopped
 		} else {
 			s.logf("restart %s: %v", p.spec.Name, err)
 			p.state = StateFailed
 		}
+		p.finishReady(err)
 		p.mu.Unlock()
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), readyTimeout(p.spec))
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	if err := waitReady(ctx, p); err != nil {
-		s.logf("restart %s: not ready: %v", p.spec.Name, err)
+	stopWatch := make(chan struct{})
+	go func() {
+		select {
+		case <-stopCh:
+			cancel()
+		case <-stopWatch:
+		}
+	}()
+	rerr := waitReady(ctx, p)
+	close(stopWatch)
+	if rerr != nil {
+		s.logf("restart %s: not ready: %v", p.spec.Name, rerr)
+		_ = s.stopProc(context.Background(), p)
+		p.mu.Lock()
+		if p.stopping {
+			p.state = StateStopped
+		} else {
+			p.state = StateFailed
+		}
+		p.finishReady(rerr)
+		p.mu.Unlock()
 		return
 	}
 	p.mu.Lock()
-	if p.state == StateStarting {
+	if p.state == StateStarting && !p.stopping {
 		p.state = StateRunning
+		p.finishReady(nil)
+	} else {
+		p.finishReady(errs.New(errs.Cancelled, "%s was stopped", p.spec.Name))
 	}
 	p.mu.Unlock()
 }
@@ -250,9 +348,25 @@ func waitReady(ctx context.Context, p *proc) error {
 	p.mu.Lock()
 	exited := p.exited
 	p.mu.Unlock()
+
+	// Abort any in-flight Ready probe immediately if the child exits.
+	probeCtx, cancelProbe := context.WithCancel(ctx)
+	doneWatch := make(chan struct{})
+	go func() {
+		select {
+		case <-exited:
+			cancelProbe()
+		case <-doneWatch:
+		}
+	}()
+	defer func() {
+		close(doneWatch)
+		cancelProbe()
+	}()
+
 	delay := 10 * time.Millisecond
 	for {
-		err := p.spec.Ready(ctx)
+		err := p.spec.Ready(probeCtx)
 		if err == nil {
 			return nil
 		}
@@ -277,21 +391,32 @@ func (s *Supervisor) Stop(ctx context.Context, name string) error {
 	if !ok {
 		return nil
 	}
+	return s.stopProc(ctx, p)
+}
+
+func (s *Supervisor) stopProc(ctx context.Context, p *proc) error {
 	p.mu.Lock()
 	cmd, exited := p.cmd, p.exited
-	p.stopping = true
-	if p.state != StateStopped && p.state != StateFailed {
-		p.state = StateStopping
-	}
-	p.mu.Unlock()
+	p.markStopping()
 	if cmd == nil || cmd.Process == nil {
+		p.state = StateStopped
+		p.finishReady(errs.New(errs.Cancelled, "%s was stopped", p.spec.Name))
+		p.mu.Unlock()
 		return nil
 	}
 	select {
 	case <-exited:
+		p.state = StateStopped
+		p.finishReady(errs.New(errs.Cancelled, "%s was stopped", p.spec.Name))
+		p.mu.Unlock()
 		return nil
 	default:
 	}
+	if p.state != StateStopped && p.state != StateFailed {
+		p.state = StateStopping
+	}
+	p.mu.Unlock()
+
 	sig := p.spec.StopSignal
 	if sig == 0 {
 		sig = syscall.SIGTERM
@@ -358,6 +483,9 @@ func (s *Supervisor) Status(name string) (State, int) {
 
 // Tail returns the last n lines of a file (best effort).
 func Tail(path string, n int) string {
+	if n <= 0 {
+		return ""
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return "(no log)"
@@ -373,7 +501,8 @@ func Tail(path string, n int) string {
 		off = 0
 	}
 	buf := make([]byte, fi.Size()-off)
-	_, _ = f.ReadAt(buf, off)
+	readN, _ := f.ReadAt(buf, off)
+	buf = buf[:readN]
 	lines := strings.Split(strings.TrimRight(string(buf), "\n"), "\n")
 	if len(lines) > n {
 		lines = lines[len(lines)-n:]
@@ -397,19 +526,38 @@ func KillStale(pidFile string, exeBases ...string) {
 	if syscall.Kill(pid, 0) != nil {
 		return
 	}
-	out, err := exec.Command("ps", "-o", "comm=", "-p", strconv.Itoa(pid)).Output()
-	if err != nil || !contains(exeBases, filepath.Base(strings.TrimSpace(string(out)))) {
+	if !matchesLiveProcess(pid, exeBases) {
 		return
 	}
 	_ = syscall.Kill(pid, syscall.SIGTERM)
-	for i := 0; i < 100; i++ {
-		if syscall.Kill(pid, 0) != nil {
+	for range 100 {
+		if syscall.Kill(pid, 0) != nil || !matchesLiveProcess(pid, exeBases) {
 			return
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	_ = syscall.Kill(-pid, syscall.SIGKILL)
-	_ = syscall.Kill(pid, syscall.SIGKILL)
+	// Re-verify process identity immediately before SIGKILL to guard against PID reuse.
+	if matchesLiveProcess(pid, exeBases) {
+		_ = syscall.Kill(-pid, syscall.SIGKILL)
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+	}
+}
+
+func matchesLiveProcess(pid int, exeBases []string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "ps", "-o", "stat=,comm=", "-p", strconv.Itoa(pid)).Output()
+	if err != nil {
+		return false
+	}
+	fields := strings.Fields(strings.TrimSpace(string(out)))
+	if len(fields) < 2 {
+		return false
+	}
+	if strings.Contains(fields[0], "Z") {
+		return false // zombie already exited; cannot be killed further
+	}
+	return contains(exeBases, filepath.Base(fields[1]))
 }
 
 func contains(list []string, s string) bool {

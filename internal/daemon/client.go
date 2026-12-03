@@ -4,19 +4,25 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"syscall"
 	"time"
 
 	"github.com/anandrajaram21/wp-fast/internal/errs"
+	"github.com/anandrajaram21/wp-fast/internal/fsutil"
 	"github.com/anandrajaram21/wp-fast/internal/output"
 	"github.com/anandrajaram21/wp-fast/internal/paths"
 )
+
+const maxAPIResponseBytes = 10 << 20 // 10 MiB
 
 // Client talks to the daemon over its unix socket.
 type Client struct {
@@ -29,7 +35,7 @@ func NewClient(p paths.Paths) *Client {
 	sock := p.DaemonSocket()
 	tr := &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			var d net.Dialer
+			d := net.Dialer{Timeout: 5 * time.Second}
 			return d.DialContext(ctx, "unix", sock)
 		},
 		DisableKeepAlives: true,
@@ -44,12 +50,21 @@ func (c *Client) call(ctx context.Context, method, path string, out any) error {
 	}
 	resp, err := c.hc.Do(req)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			return errs.Wrap(err, errs.Cancelled, "daemon request cancelled")
+		}
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return errs.Wrap(err, errs.Unavailable, "wpf daemon request timed out").WithHint("see `wpf daemon status` or %s", c.paths.DaemonLog())
+		}
 		return errs.Wrap(err, errs.Unavailable, "wpf daemon is not running").WithHint("it starts automatically with `wpf start`; see `wpf daemon status`")
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAPIResponseBytes+1))
 	if err != nil {
 		return err
+	}
+	if len(body) > maxAPIResponseBytes {
+		return errs.New(errs.Internal, "daemon response exceeded %d bytes", maxAPIResponseBytes)
 	}
 	if resp.StatusCode >= 300 {
 		var e struct {
@@ -78,19 +93,28 @@ func (c *Client) Status(ctx context.Context) (*Status, error) {
 // StartSite starts a site and waits until it is ready.
 func (c *Client) StartSite(ctx context.Context, id string) (*SiteStatus, error) {
 	var st SiteStatus
-	return &st, c.call(ctx, http.MethodPost, "/v1/sites/"+id+"/start", &st)
+	if err := c.call(ctx, http.MethodPost, "/v1/sites/"+url.PathEscape(id)+"/start", &st); err != nil {
+		return nil, err
+	}
+	return &st, nil
 }
 
 // StopSite stops a site.
 func (c *Client) StopSite(ctx context.Context, id string) (*SiteStatus, error) {
 	var st SiteStatus
-	return &st, c.call(ctx, http.MethodPost, "/v1/sites/"+id+"/stop", &st)
+	if err := c.call(ctx, http.MethodPost, "/v1/sites/"+url.PathEscape(id)+"/stop", &st); err != nil {
+		return nil, err
+	}
+	return &st, nil
 }
 
 // RestartSite restarts a site.
 func (c *Client) RestartSite(ctx context.Context, id string) (*SiteStatus, error) {
 	var st SiteStatus
-	return &st, c.call(ctx, http.MethodPost, "/v1/sites/"+id+"/restart", &st)
+	if err := c.call(ctx, http.MethodPost, "/v1/sites/"+url.PathEscape(id)+"/restart", &st); err != nil {
+		return nil, err
+	}
+	return &st, nil
 }
 
 // Reload makes the daemon re-read the site registry (after create/delete/rename).
@@ -112,11 +136,14 @@ func (c *Client) Shutdown(ctx context.Context, keepState bool) error {
 	if err := c.call(ctx, http.MethodPost, "/v1/shutdown"+q, nil); err != nil {
 		return err
 	}
+	if st.PID <= 0 {
+		return nil
+	}
 	// The control socket disappears as soon as the API stops, before sites are stopped, so
 	// wait for the process itself to exit.
 	deadline := time.Now().Add(60 * time.Second)
 	for time.Now().Before(deadline) {
-		if syscall.Kill(st.PID, 0) != nil {
+		if err := syscall.Kill(st.PID, 0); errors.Is(err, syscall.ESRCH) {
 			return nil
 		}
 		select {
@@ -131,9 +158,22 @@ func (c *Client) Shutdown(ctx context.Context, keepState bool) error {
 // Ensure makes sure a daemon from this exact binary is running, starting (or upgrading) it
 // as needed. Sites running under an outdated daemon are restored by the new one.
 func (c *Client) Ensure(ctx context.Context, logf output.Logf) (*Status, error) {
-	st, err := c.Status(ctx)
-	if err == nil {
-		exe, mod := identity(daemonExe())
+	exe, mod := identity(daemonExe())
+	if st, err := c.Status(ctx); err == nil && st.Exe == exe && st.ExeModTime == mod {
+		return st, nil
+	}
+	if err := c.paths.Ensure(); err != nil {
+		return nil, err
+	}
+	// Serialize concurrent Ensure/spawn calls so parallel CLI/MCP commands do not race
+	// on starting duplicate daemons or clobbering wpfd.error.
+	lock, err := fsutil.AcquireLock(ctx, filepath.Join(c.paths.Locks(), "daemon-spawn.lock"))
+	if err != nil {
+		return nil, err
+	}
+	defer lock.Release()
+
+	if st, err := c.Status(ctx); err == nil {
 		if st.Exe == exe && st.ExeModTime == mod {
 			return st, nil
 		}
