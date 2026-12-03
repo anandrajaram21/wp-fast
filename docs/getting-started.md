@@ -79,7 +79,7 @@ shop/
 ├── conf/
 │   ├── php/*.ini                  # custom PHP INI overrides
 │   └── mysql/my.cnf               # custom MySQL/MariaDB overrides
-├── logs/                          # php-error.log, php-fpm.log, mysql-error.log, access.log, web-error.log
+├── logs/                          # php/{error,fpm}.log, mysql/error.log, web/{access,error}.log
 ├── .wpf/                          # local DB data & runtime state (git-ignored)
 ├── AGENTS.md                      # project guide for AI coding agents
 ├── CLAUDE.md                      # imports AGENTS.md for Claude Code

@@ -14,7 +14,7 @@ How `wpf` routes requests, supervises processes, keeps startup times around a se
 
 1. **CLI & MCP client/server (`wpf …`, `wpf mcp`):** Thin adapters over `internal/app` that prepare runtimes, mutate manifests/registries, and talk to the daemon over a local Unix socket (`~/.wpf/run/wpfd.sock`).
 2. **Background daemon (`wpf daemon run` / `wpfd`):** Hosts the HTTP/1.1 + HTTP/2 router on ports 80/443, supervises per-site PHP-FPM, MySQL/MariaDB, and shared Mailpit, and serves a local JSON control API. The daemon never downloads anything (`runtime.Manager.Offline = true`).
-3. **Privileged hosts helper (`wpf-helper`):** The exact same binary installed root-owned as `/usr/local/libexec/wpf-helper`, dispatching immediately to `internal/helper` where it can **only** rewrite `wpf`'s delimited block in `/etc/hosts`.
+3. **Privileged hosts helper (`wpf-helper`):** The exact same binary installed root-owned as `/Library/PrivilegedHelperTools/wpf-helper` (macOS) or `/usr/local/libexec/wpf-helper` (Linux), dispatching immediately to `internal/helper` where it can **only** rewrite `wpf`'s delimited block in `/etc/hosts`.
 
 ```mermaid
 flowchart LR
@@ -37,7 +37,7 @@ flowchart LR
 1. **TLS termination:** `internal/router` looks up the SNI hostname against the active route table (supporting exact domains, aliases, and `*.domain` for subdomain multisite) and mints a cached leaf certificate signed by the local CA.
 2. **Route & resolve:** `internal/router/resolve.go` cleans the URL path, rejects `..`/NUL/dotfile/sensitive paths (`wp-config.php`, `.htaccess`, etc.), resolves subdirectory multisite rewrites, and classifies each request as static file, PHP script (with `PATH_INFO` support), directory slash redirect, or front-controller fallback (`index.php`).
 3. **FastCGI execution:** `internal/fcgi` streams the HTTP request over the site's short Unix socket (`~/.wpf/run/<8-char-id>/php-fpm.sock`, staying well within macOS's 104-byte `sun_path` limit) directly to PHP-FPM — no nginx or Apache layer in between.
-4. **Access & error logs:** Requests are logged to `<site>/logs/access.log` with sensitive query parameters (such as login tokens) redacted.
+4. **Access & error logs:** Requests are logged to `<site>/logs/web/access.log` with sensitive query parameters (such as login tokens) redacted.
 
 ## Daemon & supervision
 

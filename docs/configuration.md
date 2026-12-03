@@ -54,8 +54,7 @@ Every site directory has a `wpf.json` that you can commit to Git so teammates re
     "version": "8.4"
   },
   "https": true,
-  "multisite": "",
-  "table_prefix": "wp_"
+  "multisite": ""
 }
 ```
 
@@ -64,7 +63,7 @@ Every site directory has a `wpf.json` that you can commit to Git so teammates re
 
 ## PHP & MySQL overrides
 
-Generated runtime configs live under `.wpf/` and are rewritten on every start. Place persistent overrides in your site's `conf/` directory, then run `wpf restart`:
+Generated runtime configs (`php.ini`, `php-fpm.conf`, `my.cnf`) live under `~/.wpf/run/<site-id>/` and are rewritten on every start. Place persistent overrides in your site's `conf/` directory, then run `wpf restart`:
 
 - **PHP:** Drop any `.ini` file into `conf/php/` (e.g. `conf/php/custom.ini`):
   ```ini

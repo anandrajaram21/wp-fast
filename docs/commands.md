@@ -15,7 +15,7 @@ Complete CLI reference for `wpf`. Every command supports `--json` (or `WPF_JSON=
 | `--json` | Emit one structured JSON document on stdout (also `WPF_JSON=1`) |
 | `-q`, `--quiet` | Suppress progress output on stderr |
 | `-s`, `--site <selector>` | Target site by name, domain, ID, or path (default: current directory) |
-| `-v`, `--version` | Print the `wpf` version (honors `--json`) |
+| `-v`, `--version` | Print the `wpf` version (honors `--json`); root command only, e.g. `wpf --version` |
 
 > [!TIP]
 > Commands that take a site as an optional positional argument (`info`, `start`, `stop`, `restart`, `delete`, `set`, `export`, `open`, `login`, `logs`, `env`, `shell`, `mail`, `agent install`) accept either `wpf info shop` or `wpf --site shop info`.

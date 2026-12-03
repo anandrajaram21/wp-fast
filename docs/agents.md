@@ -22,7 +22,7 @@
   }
   ```
 - **Never blocks on prompts:** When stdin is not a TTY (or `WPF_NONINTERACTIVE=1` / `CI=1`), confirmation prompts fail immediately with `usage` and a hint to pass `--yes`, and sudo never prompts interactively.
-- **No ANSI noise:** Color styling is automatically disabled whenever stdout/stderr is not a TTY or `NO_COLOR` is set.
+- **No ANSI noise:** Color styling is automatically disabled whenever stdout/stderr is not a TTY or `NO_COLOR` is set (unless `FORCE_COLOR`/`CLICOLOR_FORCE` is set). `--json` output is never colored.
 - **Idempotent & auto-starting:** `wpf start` on a running site succeeds; `wpf stop` on a stopped site succeeds; commands that need a running site (`wp`, `eval`, `db *`, `login`) start it automatically.
 - **Read-only SQL by default:** `wpf db query` runs inside a `READ ONLY` transaction unless `--write` is explicitly passed.
 - **Browser-ready auth & mail testing:** `wpf login --json` mints a single-use wp-admin URL (valid 5 minutes), and `wpf mail list --json` / `wpf mail read latest --json` inspect captured password resets, WooCommerce receipts, and form emails.

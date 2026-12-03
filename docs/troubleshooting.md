@@ -19,7 +19,7 @@ wpf doctor --json
 
 ## Ports 80/443 already in use
 
-Another local web server (Apache, nginx, Caddy, Herd, Valet, Local, Docker) is listening on port 80 or 443.
+Another local web server (Apache, nginx, Caddy, Herd, Valet, Docker, or another local WordPress app) is listening on port 80 or 443.
 
 **Option 1:** Stop the conflicting server (check with `lsof -nP -iTCP:80,443 -sTCP:LISTEN` on macOS or `ss -tlnp` on Linux).
 
@@ -68,7 +68,7 @@ wpf logs --service php -n 100
 wpf logs --service web -n 100
 ```
 
-Also check the daemon log at `~/.wpf/logs/wpfd.log`.
+Also check the daemon log at `~/.wpf/logs/daemon.log`.
 
 For WordPress application errors, enable `WP_DEBUG_LOG`:
 
