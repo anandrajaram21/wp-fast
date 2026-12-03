@@ -197,7 +197,7 @@ func (a *App) ImportSite(ctx context.Context, o ImportOptions) (*CreateResult, e
 
 	if fi.IsDir() {
 		a.Logf("copying %s", src)
-		if err := copyImportDir(ctx, src, staging); err != nil {
+		if err := copyImportDir(ctx, src, staging, a.Logf); err != nil {
 			return nil, err
 		}
 	} else {
@@ -249,19 +249,9 @@ func (a *App) ImportSite(ctx context.Context, o ImportOptions) (*CreateResult, e
 	if !empty {
 		return nil, errs.New(errs.Conflict, "%s is not empty", dir).WithHint("pass --dir to choose another location")
 	}
-	createdDir := false
-	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
+	cleanup, err := claimSiteDir(dir)
+	if err != nil {
 		return nil, err
-	}
-	if err := os.Mkdir(dir, 0o755); err == nil {
-		createdDir = true
-	} else if !errors.Is(err, os.ErrExist) {
-		return nil, err
-	}
-	cleanup := func() {
-		if createdDir {
-			_ = os.RemoveAll(dir)
-		}
 	}
 
 	// Normalize into the standard layout: <dir>/app/public holds WordPress.
@@ -318,8 +308,43 @@ func (a *App) ImportSite(ctx context.Context, o ImportOptions) (*CreateResult, e
 	return res, nil
 }
 
-// copyImportDir copies a local directory into staging while rejecting symlinks that point outside src.
-func copyImportDir(ctx context.Context, src, dst string) error {
+// claimSiteDir creates dir, or accepts it when it already exists and is empty. The
+// returned cleanup undoes the claim after a failure: it removes dir if it was created
+// here, and otherwise removes everything placed inside it (it was empty beforehand).
+func claimSiteDir(dir string) (func(), error) {
+	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
+		return nil, err
+	}
+	if err := os.Mkdir(dir, 0o755); err == nil {
+		return func() { _ = os.RemoveAll(dir) }, nil
+	} else if !errors.Is(err, os.ErrExist) {
+		return nil, err
+	}
+	empty, err := fsutil.IsDirEmpty(dir)
+	if err != nil {
+		return nil, err
+	}
+	if !empty {
+		return nil, errs.New(errs.Conflict, "%s is not empty", dir).WithHint("pass --dir to choose another location")
+	}
+	return func() {
+		entries, _ := os.ReadDir(dir)
+		for _, e := range entries {
+			_ = os.RemoveAll(filepath.Join(dir, e.Name()))
+		}
+	}, nil
+}
+
+// copyImportDir copies a local directory into staging. src may itself be a symlink to the
+// site folder. Symlinks inside it that are broken or point outside src (e.g. a plugin linked
+// from a separate checkout) are skipped with a warning rather than copied.
+func copyImportDir(ctx context.Context, src, dst string, logf func(string, ...any)) error {
+	if logf == nil {
+		logf = func(string, ...any) {}
+	}
+	if resolved, err := filepath.EvalSymlinks(src); err == nil {
+		src = resolved
+	}
 	canonSrc := canonicalPath(src)
 	return filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -346,11 +371,13 @@ func copyImportDir(ctx context.Context, src, dst string) error {
 		case info.Mode()&os.ModeSymlink != 0:
 			resolved, rerr := filepath.EvalSymlinks(path)
 			if rerr != nil {
-				return errs.Wrap(rerr, errs.InvalidInput, "unresolvable symlink %q in import source", rel)
+				logf("warning: skipping broken symlink %s (%v)", rel, rerr)
+				return nil //nolint:nilerr // a dangling link is skipped, not fatal
 			}
 			resolved = canonicalPath(resolved)
 			if resolved != canonSrc && !strings.HasPrefix(resolved, canonSrc+string(filepath.Separator)) {
-				return errs.New(errs.InvalidInput, "symlink %q escapes import source", rel)
+				logf("warning: skipping symlink %s (points outside the import source, to %s)", rel, resolved)
+				return nil
 			}
 			link, err := os.Readlink(path)
 			if err != nil {
@@ -540,19 +567,9 @@ func (a *App) CloneSite(ctx context.Context, query string, o CreateOptions) (*Cr
 	}
 
 	a.Logf("copying files")
-	createdDir := false
-	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
+	cleanup, err := claimSiteDir(dir)
+	if err != nil {
 		return nil, err
-	}
-	if err := os.Mkdir(dir, 0o755); err == nil {
-		createdDir = true
-	} else if !errors.Is(err, os.ErrExist) {
-		return nil, err
-	}
-	cleanup := func() {
-		if createdDir {
-			_ = os.RemoveAll(dir)
-		}
 	}
 	entries, err := os.ReadDir(s.Path)
 	if err != nil {

@@ -11,6 +11,7 @@ import (
 	"github.com/anandrajaram21/wp-fast/internal/config"
 	"github.com/anandrajaram21/wp-fast/internal/daemon"
 	"github.com/anandrajaram21/wp-fast/internal/errs"
+	"github.com/anandrajaram21/wp-fast/internal/fsutil"
 	"github.com/anandrajaram21/wp-fast/internal/paths"
 	"github.com/anandrajaram21/wp-fast/internal/site"
 )
@@ -147,5 +148,85 @@ func TestParseTrailingInt(t *testing.T) {
 	}
 	if got := parseTrailingInt("0"); got != 0 {
 		t.Fatalf("got %d, want 0", got)
+	}
+}
+
+func TestCopyImportDirSymlinks(t *testing.T) {
+	base := t.TempDir()
+	src := filepath.Join(base, "site")
+	outside := filepath.Join(base, "plugin")
+	for _, d := range []string{filepath.Join(src, "wp-content"), outside} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(src, "wp-config.php"), []byte("<?php"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mustSymlink := func(target, link string) {
+		t.Helper()
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustSymlink("wp-config.php", filepath.Join(src, "inside-link"))
+	mustSymlink(outside, filepath.Join(src, "wp-content", "plugin"))
+	mustSymlink("missing", filepath.Join(src, "broken"))
+	latest := filepath.Join(base, "latest")
+	mustSymlink(src, latest) // the import source itself is a symlink
+
+	dst := t.TempDir()
+	var warnings []string
+	logf := func(f string, args ...any) { warnings = append(warnings, f) }
+	if err := copyImportDir(context.Background(), latest, dst, logf); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dst, "wp-config.php")); err != nil {
+		t.Fatalf("files behind a symlinked source were not copied: %v", err)
+	}
+	if l, err := os.Readlink(filepath.Join(dst, "inside-link")); err != nil || l != "wp-config.php" {
+		t.Fatalf("internal symlink not preserved: %q %v", l, err)
+	}
+	for _, skipped := range []string{"wp-content/plugin", "broken"} {
+		if _, err := os.Lstat(filepath.Join(dst, skipped)); !os.IsNotExist(err) {
+			t.Errorf("%s should have been skipped", skipped)
+		}
+	}
+	if len(warnings) != 2 {
+		t.Errorf("want 2 warnings for skipped symlinks, got %q", warnings)
+	}
+}
+
+func TestClaimSiteDirCleanup(t *testing.T) {
+	base := t.TempDir()
+
+	created := filepath.Join(base, "new")
+	cleanup, err := claimSiteDir(created)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanup()
+	if _, err := os.Stat(created); !os.IsNotExist(err) {
+		t.Fatal("a directory created by the claim must be removed")
+	}
+
+	existing := filepath.Join(base, "empty")
+	if err := os.Mkdir(existing, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cleanup, err = claimSiteDir(existing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(existing, "app", "public"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cleanup()
+	if empty, err := fsutil.IsDirEmpty(existing); err != nil || !empty {
+		t.Fatalf("a pre-existing empty directory must be emptied again (empty=%v, err=%v)", empty, err)
+	}
+
+	if _, err := claimSiteDir(base); !errs.Is(err, errs.Conflict) {
+		t.Fatalf("non-empty directory: err = %v, want conflict", err)
 	}
 }
