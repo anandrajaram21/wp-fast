@@ -124,3 +124,8 @@ Keep `wpfd` (and whichever sites were running before reboot) coming back automat
 wpf daemon autostart        # installs launchd agent (macOS) or systemd user unit (Linux)
 wpf daemon autostart --off  # removes the login service
 ```
+
+The login item runs wpf by the path you invoked it with, without resolving symlinks, so a
+package-manager path such as `/run/current-system/sw/bin/wpf` (Nix) or `/opt/homebrew/bin/wpf`
+keeps working across updates. If it ever points at a binary that is gone or isn't the current
+wpf, `wpf doctor` flags it; run `wpf daemon autostart` again to fix it.

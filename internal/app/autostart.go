@@ -6,9 +6,11 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"html"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	goruntime "runtime"
 	"strconv"
 	"strings"
@@ -33,6 +35,79 @@ func systemdUnit() (string, error) {
 		return "", fmt.Errorf("find home directory: %w", err)
 	}
 	return filepath.Join(home, ".config", "systemd", "user", "wpf.service"), nil
+}
+
+var (
+	plistProgramRe = regexp.MustCompile(`<key>ProgramArguments</key>\s*<array>\s*<string>([^<]*)</string>`)
+	unitExecRe     = regexp.MustCompile(`(?m)^ExecStart=(?:"((?:[^"\\]|\\.)*)"|(\S+))`)
+)
+
+// autostartExe is the binary the login item runs: the path wpf was invoked by, without resolving
+// symlinks. Package managers (Nix profiles, Homebrew) expose wpf through a stable symlink whose
+// target changes on every update, so the resolved path would go stale (and on Nix eventually be
+// garbage-collected).
+func autostartExe() (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Abs(exe)
+}
+
+// AutostartExe returns the binary the installed login item runs, if one is installed.
+func AutostartExe() (string, bool) {
+	var p string
+	var err error
+	if goruntime.GOOS == "darwin" {
+		p, err = launchdPlist()
+	} else {
+		p, err = systemdUnit()
+	}
+	if err != nil {
+		return "", false
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return "", false
+	}
+	return parseAutostartExe(string(b))
+}
+
+func parseAutostartExe(s string) (string, bool) {
+	if m := plistProgramRe.FindStringSubmatch(s); m != nil {
+		return html.UnescapeString(m[1]), true
+	}
+	if m := unitExecRe.FindStringSubmatch(s); m != nil {
+		if m[1] != "" {
+			return strings.NewReplacer(`\"`, `"`, `\\`, `\`).Replace(m[1]), true
+		}
+		return m[2], true
+	}
+	return "", false
+}
+
+// AutostartStale reports why the login item would not start this wpf: its binary is gone, or it
+// resolves to a different binary than the one running. Empty when it is fine or not installed.
+func AutostartStale() string {
+	exe, ok := AutostartExe()
+	if !ok {
+		return ""
+	}
+	target, err := filepath.EvalSymlinks(exe)
+	if err != nil {
+		return "it runs " + exe + ", which no longer exists"
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	if r, err := filepath.EvalSymlinks(self); err == nil {
+		self = r
+	}
+	if target != self {
+		return "it runs " + exe + ", not this wpf (" + self + ")"
+	}
+	return ""
 }
 
 // AutostartInstalled reports whether the daemon starts at login.
@@ -60,12 +135,9 @@ func systemdQuote(s string) string {
 // InstallAutostart registers the daemon to start at login (launchd on macOS, systemd --user on Linux).
 // Sites that were running when the machine shut down come back automatically.
 func (a *App) InstallAutostart(ctx context.Context) (string, error) {
-	exe, err := os.Executable()
+	exe, err := autostartExe()
 	if err != nil {
 		return "", err
-	}
-	if r, err := filepath.EvalSymlinks(exe); err == nil {
-		exe = r
 	}
 	switch goruntime.GOOS {
 	case "darwin":

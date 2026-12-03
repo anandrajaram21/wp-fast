@@ -60,7 +60,11 @@ func (a *App) Doctor(ctx context.Context) *Report {
 	} else {
 		r.add(Step{Name: "daemon", OK: true, Detail: fmt.Sprintf("running %s (pid %d), mailpit %s", st.Version, st.PID, st.Mailpit)})
 	}
-	r.add(Step{Name: "autostart", OK: true, Detail: map[bool]string{true: "daemon starts at login", false: "off (enable with `wpf daemon autostart`)"}[AutostartInstalled()]})
+	if why := AutostartStale(); why != "" {
+		r.add(Step{Name: "autostart", OK: false, Detail: "the login item won't start this wpf: " + why, Fix: "wpf daemon autostart"})
+	} else {
+		r.add(Step{Name: "autostart", OK: true, Detail: map[bool]string{true: "daemon starts at login", false: "off (enable with `wpf daemon autostart`)"}[AutostartInstalled()]})
+	}
 
 	m := hosts.FromEnv(false)
 	if !m.Lookup(a.MailpitHost()) {
