@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Guidance for AI coding agents (and humans) working in this repo. `CLAUDE.md` is a symlink to this file. User-facing documentation is in [README.md](README.md).
+Guidance for AI coding agents (and humans) working in this repo. `CLAUDE.md` is a symlink to this file. User-facing documentation lives in [README.md](README.md) and [`docs/`](docs/).
 
 ## What this is
 
@@ -26,6 +26,7 @@ Goals, in priority order:
 | Build | `just build` (writes `bin/wpf`) |
 | Run | `just run <args>` |
 | Unit tests | `just test` |
+| Race-detector tests | `just test-race` |
 | End-to-end test (real PHP/MySQL/HTTPS on ports 18080/18443) | `just test-integration` |
 | Lint | `just lint` |
 | Format | `just fmt` |
@@ -58,7 +59,7 @@ internal/site/        wpf.json manifest, ~/.wpf/sites.json registry, site lookup
 internal/config/      ~/.wpf/config.json
 internal/paths/       every location under ~/.wpf
 internal/errs/        structured errors with stable codes → exit codes
-internal/output/      JSON / table rendering
+internal/output/      goroutine-safe Printer, JSON output, ANSI-aware tables and TTY styling
 ```
 
 Rules:
@@ -75,7 +76,7 @@ Rules:
 - Commands are idempotent where possible (`start` on a running site succeeds).
 - Commands that need a running site start it (`ensureRunning`).
 - Never print secrets other than the documented local DB credentials (root/root).
-- When adding a command, add the matching MCP tool if it is useful to agents, and update the skill in `internal/app/assets/SKILL.md` (then `just sync-skill` to copy it into the Claude Code plugin under `plugin/`) and the README.
+- When adding a command, add the matching MCP tool if it is useful to agents, update the skill in `internal/app/assets/SKILL.md` (then `just sync-skill` to copy it into the Claude Code plugin under `plugin/`), and update [`docs/commands.md`](docs/commands.md) / [`docs/agents.md`](docs/agents.md).
 
 ## Conventions
 
