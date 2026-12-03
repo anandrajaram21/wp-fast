@@ -80,7 +80,7 @@ type ExportInput struct {
 type ImportInput struct {
 	Source   string `json:"source" jsonschema:"path to a .zip archive or directory containing WordPress files and optionally a .sql dump"`
 	Name     string `json:"name,omitempty" jsonschema:"name for the new site (default derived from the source)"`
-	Dir      string `json:"dir,omitempty" jsonschema:"directory for the new site; defaults to ~/Sites/<name> when name is given"`
+	Dir      string `json:"dir,omitempty" jsonschema:"directory for the new site; defaults to ~/Sites/<name>"`
 	Domain   string `json:"domain,omitempty" jsonschema:"custom domain for the imported site"`
 	PHP      string `json:"php,omitempty" jsonschema:"PHP version override, e.g. 8.3"`
 	Database string `json:"database,omitempty" jsonschema:"database engine:version override, e.g. mysql:8.4"`
@@ -195,14 +195,13 @@ func registerSiteTools(s *mcp.Server, a *app.App) {
 		})
 	tool(s, "site_import", "Import site", "Create a new site from a .zip or directory (a wpf export or any WordPress backup with an optional .sql dump). URLs are rewritten to the new domain.", openWorldMutating,
 		func(ctx context.Context, in ImportInput) (*app.CreateResult, error) {
-			dir := in.Dir
-			if dir == "" && in.Name != "" {
-				dir = sitesDir(in.Name)
-			}
+			// Never fall back to the MCP server's working directory: default to ~/Sites/<name>,
+			// including when the name is derived from the source.
 			return a.ImportSite(ctx, app.ImportOptions{
-				Source: in.Source,
+				Source:    in.Source,
+				ParentDir: sitesDir(""),
 				CreateOptions: app.CreateOptions{
-					Name: in.Name, Dir: dir, Domain: in.Domain, PHP: in.PHP, Database: in.Database, HTTPS: in.HTTPS,
+					Name: in.Name, Dir: in.Dir, Domain: in.Domain, PHP: in.PHP, Database: in.Database, HTTPS: in.HTTPS,
 				},
 			})
 		})

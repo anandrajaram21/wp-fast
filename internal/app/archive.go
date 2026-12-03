@@ -172,6 +172,9 @@ func addZipFile(zw *zip.Writer, path, name string) error {
 // ImportOptions configures ImportSite.
 type ImportOptions struct {
 	Source string // .zip archive or directory containing a WordPress site
+	// ParentDir, when Dir is empty, places the site at ParentDir/<name> once the name is
+	// known (it may be derived from the source). Empty means the current directory.
+	ParentDir string
 	CreateOptions
 }
 
@@ -226,6 +229,9 @@ func (a *App) ImportSite(ctx context.Context, o ImportOptions) (*CreateResult, e
 		} else {
 			co.Name = site.Slugify(strings.TrimSuffix(filepath.Base(src), filepath.Ext(src)))
 		}
+	}
+	if co.Dir == "" && o.ParentDir != "" && co.Name != "" {
+		co.Dir = filepath.Join(o.ParentDir, co.Name)
 	}
 	if existing != nil {
 		if co.PHP == "" {
