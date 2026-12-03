@@ -49,14 +49,9 @@ func extract(archive, dest string, strip int) error {
 			_ = gz.Close()
 			return err
 		}
-		// Verify gzip CRC32/ISIZE trailer without unbounded read.
-		var trail [1]byte
-		if n, err := gz.Read(trail[:]); n > 0 || (err != nil && !errors.Is(err, io.EOF)) {
+		if err := finishTarStream(gz); err != nil {
 			_ = gz.Close()
-			if err != nil {
-				return fmt.Errorf("%s: %w", archive, err)
-			}
-			return fmt.Errorf("%s: unexpected trailing data after tar stream", archive)
+			return fmt.Errorf("%s: %w", archive, err)
 		}
 		return gz.Close()
 	case strings.HasSuffix(archive, ".tar.xz"):
@@ -69,9 +64,45 @@ func extract(archive, dest string, strip int) error {
 		if err != nil {
 			return fmt.Errorf("%s: %w", archive, err)
 		}
-		return extractTar(xr, root, dest, strip)
+		if err := extractTar(xr, root, dest, strip); err != nil {
+			return err
+		}
+		if err := finishTarStream(xr); err != nil {
+			return fmt.Errorf("%s: %w", archive, err)
+		}
+		return nil
 	}
 	return fmt.Errorf("unsupported archive format: %s", archive)
+}
+
+// maxTarPadding bounds the zero padding accepted after a tar end-of-archive marker.
+// tar(1) pads to a 10 KiB record by default; larger blocking factors stay well below this.
+const maxTarPadding = 1 << 20
+
+// finishTarStream consumes the decompressed bytes after the tar end-of-archive marker.
+// Real archives are zero-padded to a record boundary, so zeros are accepted; any other
+// trailing data is rejected. Reading to EOF also makes gzip and xz verify their checksums.
+func finishTarStream(r io.Reader) error {
+	buf := make([]byte, 32<<10)
+	var total int
+	for {
+		n, err := r.Read(buf)
+		for _, b := range buf[:n] {
+			if b != 0 {
+				return errors.New("unexpected trailing data after tar stream")
+			}
+		}
+		total += n
+		if total > maxTarPadding {
+			return errors.New("too much padding after tar stream")
+		}
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
 }
 
 // targetRel computes the clean relative destination inside root for an archive entry,

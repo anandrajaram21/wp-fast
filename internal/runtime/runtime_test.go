@@ -49,6 +49,13 @@ func TestParseServerVersion(t *testing.T) {
 
 func tarGz(t *testing.T, entries []tar.Header, bodies map[string]string) string {
 	t.Helper()
+	return tarGzTrailer(t, entries, bodies, nil)
+}
+
+// tarGzTrailer builds a .tar.gz whose decompressed stream has trailer appended after the
+// tar end-of-archive marker (tar(1) pads archives with zeros to a 10 KiB record).
+func tarGzTrailer(t *testing.T, entries []tar.Header, bodies map[string]string, trailer []byte) string {
+	t.Helper()
 	var buf bytes.Buffer
 	gz := gzip.NewWriter(&buf)
 	tw := tar.NewWriter(gz)
@@ -69,6 +76,9 @@ func tarGz(t *testing.T, entries []tar.Header, bodies map[string]string) string 
 		}
 	}
 	tw.Close()
+	if _, err := gz.Write(trailer); err != nil {
+		t.Fatal(err)
+	}
 	gz.Close()
 	p := filepath.Join(t.TempDir(), "a.tar.gz")
 	if err := os.WriteFile(p, buf.Bytes(), 0o644); err != nil {
@@ -92,6 +102,29 @@ func TestExtractStripAndSymlink(t *testing.T) {
 	}
 	if l, err := os.Readlink(filepath.Join(dest, "lib", "libx.dylib")); err != nil || l != "libx.1.dylib" {
 		t.Fatalf("symlink wrong: %q %v", l, err)
+	}
+}
+
+func TestExtractTrailer(t *testing.T) {
+	entries := []tar.Header{{Name: "f", Typeflag: tar.TypeReg, Mode: 0o644}}
+	bodies := map[string]string{"f": "x"}
+	cases := []struct {
+		name    string
+		trailer []byte
+		ok      bool
+	}{
+		{"none", nil, true},
+		{"record padding", make([]byte, 9*1024), true},
+		{"garbage", []byte("not padding"), false},
+		{"excessive padding", make([]byte, maxTarPadding+1), false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			err := extract(tarGzTrailer(t, entries, bodies, c.trailer), t.TempDir(), 0)
+			if (err == nil) != c.ok {
+				t.Fatalf("extract err = %v, want ok=%v", err, c.ok)
+			}
+		})
 	}
 }
 
