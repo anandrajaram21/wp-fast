@@ -231,7 +231,7 @@ func (m *Manager) WPCLI(ctx context.Context) (string, error) {
 // List returns installed managed runtimes.
 func (m *Manager) List() ([]Installed, error) {
 	var out []Installed
-	for _, k := range []Kind{KindPHP, KindMySQL, KindMariaDB, KindMailpit, KindWPCLI} {
+	for _, k := range []Kind{KindPHP, KindMySQL, KindMariaDB, KindMailpit, KindWPCLI, KindVIPMUPlugins} {
 		entries, err := os.ReadDir(filepath.Join(m.paths.Runtimes(), string(k)))
 		if errors.Is(err, os.ErrNotExist) {
 			continue

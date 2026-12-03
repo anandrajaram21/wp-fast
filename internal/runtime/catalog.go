@@ -67,6 +67,8 @@ func Available(k Kind) []string {
 		return []string{mailpitVersion}
 	case KindWPCLI:
 		return []string{wpcliVersion}
+	case KindVIPMUPlugins:
+		return []string{VIPMUPluginsDefaultRef}
 	}
 	out := make([]string, 0, len(m))
 	for v := range m {
@@ -90,6 +92,11 @@ func resolveVersion(k Kind, v string) (string, error) {
 		return mailpitVersion, nil
 	case KindWPCLI:
 		return wpcliVersion, nil
+	case KindVIPMUPlugins:
+		if IsCommit(v) {
+			return v, nil
+		}
+		return "", errs.New(errs.InvalidInput, "VIP mu-plugins versions are commit SHAs, got %q", v).WithHint("see `wpf runtime list`")
 	}
 	if full, ok := table[v]; ok {
 		return full, nil
