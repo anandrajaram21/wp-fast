@@ -63,6 +63,27 @@ func TestVIPConfigRoundTrip(t *testing.T) {
 	}
 }
 
+func TestVIPConfigGuardsLegacyDebugDefines(t *testing.T) {
+	webroot := t.TempDir()
+	cfg := filepath.Join(webroot, "wp-config.php")
+	legacy := "<?php\n$table_prefix = 'wp_';\n\ndefine( 'WP_ENVIRONMENT_TYPE', 'local' );\ndefine( 'WP_DEBUG', false );\ndefine( 'WP_DEBUG_LOG', false );\ndefine( 'WP_DEBUG_DISPLAY', false );\n\nrequire_once ABSPATH . 'wp-settings.php';\n"
+	if err := os.WriteFile(cfg, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SetVIPConfig(cfg, VIPConfigOptions{WebRoot: webroot, SiteDir: webroot}); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(cfg)
+	for _, c := range []string{"WP_ENVIRONMENT_TYPE", "WP_DEBUG", "WP_DEBUG_LOG", "WP_DEBUG_DISPLAY"} {
+		if !strings.Contains(string(b), "defined( '"+c+"' ) || define( '"+c+"',") {
+			t.Errorf("%s is still defined unguarded after the VIP block:\n%s", c, b)
+		}
+	}
+	if changed, err := SetVIPConfig(cfg, VIPConfigOptions{WebRoot: webroot, SiteDir: webroot}); err != nil || changed {
+		t.Fatalf("second SetVIPConfig must be a no-op: changed=%v err=%v", changed, err)
+	}
+}
+
 func TestVIPMarkerAndSunrise(t *testing.T) {
 	webroot := t.TempDir()
 	if err := os.MkdirAll(MUPluginsDir(webroot), 0o755); err != nil {

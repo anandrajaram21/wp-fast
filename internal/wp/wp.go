@@ -90,10 +90,10 @@ define( 'DB_COLLATE', '' );
 %s
 $table_prefix = '%s';
 
-define( 'WP_ENVIRONMENT_TYPE', 'local' );
-define( 'WP_DEBUG', %t );
-define( 'WP_DEBUG_LOG', %t );
-define( 'WP_DEBUG_DISPLAY', false );
+defined( 'WP_ENVIRONMENT_TYPE' ) || define( 'WP_ENVIRONMENT_TYPE', 'local' );
+defined( 'WP_DEBUG' ) || define( 'WP_DEBUG', %t );
+defined( 'WP_DEBUG_LOG' ) || define( 'WP_DEBUG_LOG', %t );
+defined( 'WP_DEBUG_DISPLAY' ) || define( 'WP_DEBUG_DISPLAY', false );
 
 /* Add any custom values between this line and the "stop editing" line. */
 

@@ -132,10 +132,13 @@ const vipSunriseLine = "if ( defined( 'MULTISITE' ) && MULTISITE && ! defined( '
 const vipSunriseTag = "/* wpf VIP sunrise */"
 
 var (
-	vipBlockRe      = regexp.MustCompile(`(?s)` + regexp.QuoteMeta(vipBlockBegin) + `.*?` + regexp.QuoteMeta(vipBlockEnd) + `\n?`)
-	vipSunriseRe    = regexp.MustCompile(`(?m)^.*` + regexp.QuoteMeta(vipSunriseTag) + `[ \t]*\n?`)
-	tablePrefixLn   = regexp.MustCompile(`(?m)^[ \t]*\$table_prefix\s*=.*;[ \t]*\n`)
-	wpSettingsReqRe = regexp.MustCompile(`(?m)^[ \t]*require(_once)?\s*\(?\s*ABSPATH\s*\.\s*['"]wp-settings\.php`)
+	vipBlockRe   = regexp.MustCompile(`(?s)` + regexp.QuoteMeta(vipBlockBegin) + `.*?` + regexp.QuoteMeta(vipBlockEnd) + `\n?`)
+	vipSunriseRe = regexp.MustCompile(`(?m)^.*` + regexp.QuoteMeta(vipSunriseTag) + `[ \t]*\n?`)
+	// wpf's own environment and debug defines, as written before they were guarded. A VIP
+	// application's vip-config.php (loaded earlier, from the VIP block) may define them first.
+	unguardedDebugRe = regexp.MustCompile(`(?m)^([ \t]*)define\(\s*'(WP_ENVIRONMENT_TYPE|WP_DEBUG|WP_DEBUG_LOG|WP_DEBUG_DISPLAY)'\s*,`)
+	tablePrefixLn    = regexp.MustCompile(`(?m)^[ \t]*\$table_prefix\s*=.*;[ \t]*\n`)
+	wpSettingsReqRe  = regexp.MustCompile(`(?m)^[ \t]*require(_once)?\s*\(?\s*ABSPATH\s*\.\s*['"]wp-settings\.php`)
 )
 
 // HasVIPConfig reports whether wp-config.php contains the wpf VIP block.
@@ -177,6 +180,9 @@ func SetVIPConfig(path string, o VIPConfigOptions) (changed bool, err error) {
 		}
 		out = src[:i] + "\n" + block + "\n" + src[i:]
 	}
+	// vip-config.php runs before wpf's debug defines and commonly sets WP_DEBUG itself (VIP's
+	// skeleton does for local environments), so those defines must not redefine it.
+	out = unguardedDebugRe.ReplaceAllString(out, "${1}defined( '${2}' ) || define( '${2}',")
 	if !vipSunriseRe.MatchString(out) {
 		loc := wpSettingsReqRe.FindStringIndex(out)
 		if loc == nil {
