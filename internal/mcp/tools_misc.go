@@ -64,7 +64,7 @@ type BlueprintSaveInput struct {
 // BlueprintDeleteInput configures blueprint_delete.
 type BlueprintDeleteInput struct {
 	Name    string `json:"name" jsonschema:"blueprint name to delete"`
-	Confirm bool   `json:"confirm" jsonschema:"must be true; deletion is irreversible"`
+	Confirm bool   `json:"confirm,omitempty" jsonschema:"must be true; deletion is irreversible"`
 }
 
 // ConfigOutput wraps global wpf configuration.

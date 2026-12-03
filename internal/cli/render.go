@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"path/filepath"
 	goruntime "runtime"
 	"strings"
 
@@ -41,7 +42,7 @@ func renderSite(w io.Writer, s *app.SiteInfo) {
 		{"Mail", st.URL(s.MailURL)},
 	}
 	if len(s.Logs) > 0 {
-		pairs = append(pairs, [2]string{"Logs", st.Dim(tildePath(strings.TrimSuffix(s.Logs["php"], "/php-error.log")))})
+		pairs = append(pairs, [2]string{"Logs", st.Dim(tildePath(filepath.Dir(filepath.Dir(s.Logs["php"]))))})
 	}
 	output.KV(w, pairs)
 }

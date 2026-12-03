@@ -140,8 +140,11 @@ func TestEmptySiteRejected(t *testing.T) {
 
 func TestSiteDeleteRequiresConfirm(t *testing.T) {
 	cs := connect(t)
-	if code := errorCode(t, call(t, cs, "site_delete", map[string]any{"site": "x", "confirm": false})); code != "invalid_input" {
-		t.Fatalf("code = %q, want invalid_input", code)
+	// Both an explicit false and a missing confirm must give the structured wpf error.
+	for _, args := range []map[string]any{{"site": "x", "confirm": false}, {"site": "x"}} {
+		if code := errorCode(t, call(t, cs, "site_delete", args)); code != "invalid_input" {
+			t.Fatalf("%v: code = %q, want invalid_input", args, code)
+		}
 	}
 }
 
@@ -154,8 +157,10 @@ func TestMailClearAllRequiresConfirm(t *testing.T) {
 
 func TestBlueprintDeleteRequiresConfirm(t *testing.T) {
 	cs := connect(t)
-	if code := errorCode(t, call(t, cs, "blueprint_delete", map[string]any{"name": "base", "confirm": false})); code != "invalid_input" {
-		t.Fatalf("code = %q, want invalid_input", code)
+	for _, args := range []map[string]any{{"name": "base", "confirm": false}, {"name": "base"}} {
+		if code := errorCode(t, call(t, cs, "blueprint_delete", args)); code != "invalid_input" {
+			t.Fatalf("%v: code = %q, want invalid_input", args, code)
+		}
 	}
 }
 

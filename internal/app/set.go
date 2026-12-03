@@ -25,7 +25,7 @@ type SetOptions struct {
 // Set changes a site's PHP version, domain, HTTPS or database engine, migrating data and URLs.
 func (a *App) Set(ctx context.Context, query string, o SetOptions) (*Result, error) {
 	if o.PHP == nil && o.Domain == nil && o.HTTPS == nil && o.Database == nil && o.Aliases == nil {
-		return nil, errs.New(errs.Usage, "nothing to change").WithHint("pass one or more of --php, --domain, --https, --db, --aliases")
+		return nil, errs.New(errs.Usage, "nothing to change").WithHint("pass one or more of --php, --domain, --https, --db, --alias (MCP: php, domain, https, db, aliases)")
 	}
 	s, err := a.Site(query)
 	if err != nil {

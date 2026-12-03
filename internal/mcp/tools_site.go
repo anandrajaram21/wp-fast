@@ -60,7 +60,7 @@ type InitInput struct {
 type DeleteInput struct {
 	Site      string `json:"site" jsonschema:"site name, domain, id or directory path"`
 	KeepFiles bool   `json:"keep_files,omitempty" jsonschema:"unregister the site but keep its directory and database files"`
-	Confirm   bool   `json:"confirm" jsonschema:"must be true; deletion is irreversible"`
+	Confirm   bool   `json:"confirm,omitempty" jsonschema:"must be true; deletion is irreversible"`
 }
 
 // CloneInput configures site_clone.
