@@ -200,10 +200,10 @@ func compareVersions(a, b string) int {
 	for i := 0; i < len(as) || i < len(bs); i++ {
 		var x, y int
 		if i < len(as) {
-			fmt.Sscanf(as[i], "%d", &x) //nolint:errcheck // non-numeric parts compare as 0
+			_, _ = fmt.Sscanf(as[i], "%d", &x) // non-numeric parts compare as 0
 		}
 		if i < len(bs) {
-			fmt.Sscanf(bs[i], "%d", &y) //nolint:errcheck
+			_, _ = fmt.Sscanf(bs[i], "%d", &y)
 		}
 		if x != y {
 			if x < y {

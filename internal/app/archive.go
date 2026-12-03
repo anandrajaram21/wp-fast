@@ -356,7 +356,7 @@ func copyImportDir(ctx context.Context, src, dst string) error {
 			if err != nil {
 				return err
 			}
-			return os.Symlink(link, target)
+			return os.Symlink(link, target) //nolint:gosec // G122: symlink target escape already validated above
 		case info.Mode().IsRegular():
 			return fsutil.CopyFile(path, target, info.Mode().Perm())
 		default:
@@ -420,17 +420,17 @@ func unzip(ctx context.Context, archive, dest string) error {
 		_ = root.Remove(name)
 		out, err := root.OpenFile(name, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 		if err != nil {
-			rc.Close()
+			_ = rc.Close()
 			return err
 		}
 		rem := maxImportTotalBytes - totalBytes
 		if rem < 0 {
 			_ = out.Close()
-			rc.Close()
+			_ = rc.Close()
 			return fmt.Errorf("archive exceeds maximum extracted size (%d bytes)", maxImportTotalBytes)
 		}
 		n, err := io.Copy(out, io.LimitReader(rc, rem+1))
-		rc.Close()
+		_ = rc.Close()
 		if err == nil && n > rem {
 			err = fmt.Errorf("archive exceeds maximum extracted size (%d bytes)", maxImportTotalBytes)
 		}

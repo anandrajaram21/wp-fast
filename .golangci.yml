@@ -1,13 +1,21 @@
 version: "2"
 linters:
   default: standard
+  enable:
+    - bodyclose
+    - errorlint
+    - gocritic
+    - gosec
+    - nilerr
+    - noctx
+    - rowserrcheck
+    - sqlclosecheck
   settings:
     errcheck:
       exclude-functions:
         - (io.Closer).Close
         - (*os.File).Close
         - (*archive/zip.ReadCloser).Close
-        - (*compress/gzip.Reader).Close
         - (*database/sql.DB).Close
         - (*database/sql.Conn).Close
         - (*database/sql.Rows).Close
@@ -16,7 +24,20 @@ linters:
         - fmt.Fprintf
         - fmt.Fprintln
         - fmt.Fprint
+    gosec:
+      excludes:
+        - G204 # wpf launches managed PHP/MySQL/WP-CLI/Mailpit/helper binaries by design
+        - G304 # wpf operates on user-specified site/dump/archive paths by design
+        - G306 # non-secret generated configs/manifests intentionally use 0644
+        - G301 # site/public directories intentionally use 0755
+    gocritic:
+      disabled-checks:
+        - ifElseChain
   exclusions:
     rules:
       - path: _test\.go
-        linters: [errcheck]
+        linters:
+          - errcheck
+          - gosec
+          - noctx
+          - bodyclose

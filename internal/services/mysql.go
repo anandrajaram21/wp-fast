@@ -226,7 +226,7 @@ func ensureTemplate(ctx context.Context, p paths.Paths, d *runtime.Database, log
 			WithHint("output:\n%s\n%s", tail(string(out), 15), supervisor.Tail(params.logError, 15))
 	}
 
-	server := exec.Command(d.Server, "--defaults-file="+cnfPath)
+	server := exec.CommandContext(ctx, d.Server, "--defaults-file="+cnfPath)
 	server.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := server.Start(); err != nil {
 		return "", err

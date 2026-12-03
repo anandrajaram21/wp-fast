@@ -232,7 +232,7 @@ func (a *App) importSQL(ctx context.Context, s *site.Site, p *prepared, file str
 			if err != nil {
 				return errs.Wrap(err, errs.InvalidInput, "read %s", file)
 			}
-			defer gz.Close()
+			defer func() { _ = gz.Close() }()
 			in = gz
 		}
 	}

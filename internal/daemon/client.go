@@ -203,7 +203,7 @@ func (c *Client) spawn(ctx context.Context) error {
 		return err
 	}
 	_ = os.Remove(startupErrorPath(c.paths))
-	logFile, err := os.OpenFile(c.paths.DaemonLog(), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	logFile, err := os.OpenFile(c.paths.DaemonLog(), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return err
 	}
@@ -213,7 +213,7 @@ func (c *Client) spawn(ctx context.Context) error {
 		return err
 	}
 	defer devnull.Close()
-	cmd := exec.Command(exe, "daemon", "run")
+	cmd := exec.Command(exe, "daemon", "run") //nolint:noctx // detached background daemon must outlive caller context
 	cmd.Env = append(os.Environ(), "WPF_HOME="+c.paths.Home)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = devnull, logFile, logFile
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}

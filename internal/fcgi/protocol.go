@@ -50,8 +50,8 @@ func writeRecord(w io.Writer, typ uint8, content []byte) error {
 	hdr[0] = version1
 	hdr[1] = typ
 	binary.BigEndian.PutUint16(hdr[2:], requestID)
-	binary.BigEndian.PutUint16(hdr[4:], uint16(len(content)))
-	hdr[6] = uint8(pad)
+	binary.BigEndian.PutUint16(hdr[4:], uint16(len(content))) //nolint:gosec // G115: len(content) <= maxContent (65535)
+	hdr[6] = uint8(pad)                                       //nolint:gosec // G115: pad is in 0..7
 	if _, err := w.Write(hdr[:]); err != nil {
 		return err
 	}
@@ -105,9 +105,9 @@ func encodeParams(params map[string]string) []byte {
 
 func appendLength(buf []byte, n int) []byte {
 	if n < 128 {
-		return append(buf, byte(n))
+		return append(buf, byte(n&0x7f)) //nolint:gosec // G115: 0 <= n < 128
 	}
-	return binary.BigEndian.AppendUint32(buf, uint32(n)|1<<31)
+	return binary.BigEndian.AppendUint32(buf, uint32(n&0x7fffffff)|1<<31) //nolint:gosec // G115: masked to 31-bit FastCGI length
 }
 
 // readRecord reads one record, returning its header and content (padding discarded).

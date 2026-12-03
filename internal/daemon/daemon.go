@@ -130,7 +130,8 @@ func Run(ctx context.Context, p paths.Paths) (err error) {
 
 	sock := p.DaemonSocket()
 	_ = os.Remove(sock)
-	ln, err := net.Listen("unix", sock)
+	var lc net.ListenConfig
+	ln, err := lc.Listen(ctx, "unix", sock)
 	if err != nil {
 		_ = d.router.Shutdown(context.Background())
 		return fmt.Errorf("listen on %s: %w", sock, err)
@@ -185,13 +186,13 @@ func Run(ctx context.Context, p paths.Paths) (err error) {
 	cancelRun()
 	var drainWG sync.WaitGroup
 	drainWG.Add(2)
-	go func() {
+	go func() { //nolint:gosec // G118: shutdown timeout runs after parent ctx is cancelled
 		defer drainWG.Done()
 		c, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = api.Shutdown(c)
 	}()
-	go func() {
+	go func() { //nolint:gosec // G118: shutdown timeout runs after parent ctx is cancelled
 		defer drainWG.Done()
 		c, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()

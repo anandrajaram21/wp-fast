@@ -19,6 +19,10 @@ run *args: build
 test *args:
     gotestsum --format pkgname -- ./... {{args}}
 
+# Run unit tests with the Go race detector
+test-race *args:
+    CGO_ENABLED=1 go test -race ./... {{args}}
+
 # End-to-end test with real PHP/MySQL/HTTPS (downloads runtimes on first run; uses ports 18080/18443)
 test-integration:
     go test -tags integration -count=1 -timeout 20m -v ./internal/app/ -run TestSiteLifecycle

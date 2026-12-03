@@ -78,7 +78,7 @@ func copyTreeSlow(src, dst string) error {
 			if err != nil {
 				return err
 			}
-			return os.Symlink(link, target)
+			return os.Symlink(link, target) //nolint:gosec // G122: local tree copy preserves site symlinks
 		case info.Mode().IsRegular():
 			return CopyFile(path, target, info.Mode().Perm())
 		default:
@@ -99,7 +99,7 @@ func CopyFile(src, dst string, perm os.FileMode) error {
 		return err
 	}
 	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
+		_ = out.Close()
 		return err
 	}
 	return out.Close()

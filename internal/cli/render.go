@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os/exec"
@@ -104,10 +105,10 @@ func renderReport(w io.Writer, r *app.Report) {
 	}
 }
 
-func openBrowser(url string) error {
+func openBrowser(ctx context.Context, url string) error {
 	name := "xdg-open"
 	if goruntime.GOOS == "darwin" {
 		name = "open"
 	}
-	return exec.Command(name, url).Start()
+	return exec.CommandContext(ctx, name, url).Start()
 }

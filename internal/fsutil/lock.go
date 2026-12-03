@@ -31,12 +31,12 @@ func AcquireLock(ctx context.Context, path string) (*Lock, error) {
 			continue
 		}
 		if err != unix.EWOULDBLOCK && err != unix.EAGAIN {
-			f.Close()
+			_ = f.Close()
 			return nil, fmt.Errorf("lock %s: %w", path, err)
 		}
 		select {
 		case <-ctx.Done():
-			f.Close()
+			_ = f.Close()
 			return nil, ctx.Err()
 		case <-time.After(25 * time.Millisecond):
 		}

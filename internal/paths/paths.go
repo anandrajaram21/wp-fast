@@ -104,7 +104,7 @@ func (p Paths) Ensure() error {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			return fmt.Errorf("create %s: %w", d, err)
 		}
-		if err := os.Chmod(d, 0o700); err != nil {
+		if err := os.Chmod(d, 0o700); err != nil { //nolint:gosec // G302: directory requires execute bit (0700)
 			return fmt.Errorf("chmod %s: %w", d, err)
 		}
 	}

@@ -197,7 +197,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if e.https && r.TLS == nil {
-		http.Redirect(w, r, s.httpsURL(host, r), http.StatusMovedPermanently)
+		http.Redirect(w, r, s.httpsURL(host, r), http.StatusMovedPermanently) //nolint:gosec // G710: host matched registered site in route table
 		return
 	}
 	if e.proxy != nil {
@@ -232,7 +232,7 @@ func (s *Server) serveSite(w http.ResponseWriter, r *http.Request, e *entry, hos
 		if r.URL.RawQuery != "" {
 			loc += "?" + r.URL.RawQuery
 		}
-		http.Redirect(w, r, loc, http.StatusMovedPermanently)
+		http.Redirect(w, r, loc, http.StatusMovedPermanently) //nolint:gosec // G710: normalized single-leading-slash relative path
 	case kindStatic:
 		serveStatic(w, r, res.File)
 	case kindPHP:
@@ -307,7 +307,8 @@ func (s *Server) serve(srv *http.Server, ln net.Listener, tlsOn bool) {
 }
 
 func (s *Server) listen(addr string) (net.Listener, error) {
-	ln, err := net.Listen("tcp", addr)
+	var lc net.ListenConfig
+	ln, err := lc.Listen(context.Background(), "tcp", addr)
 	if err != nil {
 		switch {
 		case errors.Is(err, syscall.EADDRINUSE):

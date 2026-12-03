@@ -75,14 +75,14 @@ func WritePHPConfig(l Layout, o PHPOptions) error {
 	if err := os.MkdirAll(l.Run, 0o700); err != nil {
 		return err
 	}
-	if err := os.Chmod(l.Run, 0o700); err != nil {
+	if err := os.Chmod(l.Run, 0o700); err != nil { //nolint:gosec // G302: directory requires execute bit (0700)
 		return err
 	}
 	for _, d := range []string{l.Sessions(), l.LoginDir()} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			return err
 		}
-		if err := os.Chmod(d, 0o700); err != nil {
+		if err := os.Chmod(d, 0o700); err != nil { //nolint:gosec // G302: directory requires execute bit (0700)
 			return err
 		}
 	}

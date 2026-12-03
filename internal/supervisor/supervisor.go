@@ -183,11 +183,11 @@ func (s *Supervisor) launch(p *proc) error {
 			return err
 		}
 	}
-	logFile, err := os.OpenFile(spec.LogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	logFile, err := os.OpenFile(spec.LogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return err
 	}
-	cmd := exec.Command(spec.Path, spec.Args...)
+	cmd := exec.Command(spec.Path, spec.Args...) //nolint:noctx // supervised process lifecycle is managed by Stop(), not Start() ctx
 	cmd.Env = spec.Env
 	cmd.Dir = spec.Dir
 	cmd.Stdout = logFile
@@ -198,12 +198,12 @@ func (s *Supervisor) launch(p *proc) error {
 	p.mu.Lock()
 	if p.stopping {
 		p.mu.Unlock()
-		logFile.Close()
+		_ = logFile.Close()
 		return errs.New(errs.Cancelled, "%s was stopped", spec.Name)
 	}
 	if err := cmd.Start(); err != nil {
 		p.mu.Unlock()
-		logFile.Close()
+		_ = logFile.Close()
 		return errs.Wrap(err, errs.ProcessFailed, "start %s", spec.Name)
 	}
 	// The child now holds its own descriptor for logFile; close the parent copy immediately.

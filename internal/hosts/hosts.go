@@ -258,7 +258,7 @@ func writeDirect(path string, data []byte) error {
 	if unix.Access(filepath.Dir(path), unix.W_OK) == nil {
 		return fsutil.WriteFileAtomic(path, data, info.Mode().Perm())
 	}
-	return os.WriteFile(path, data, info.Mode().Perm())
+	return os.WriteFile(path, data, info.Mode().Perm()) //nolint:gosec // G703: path is controlled hosts file location
 }
 
 // Lookup reports whether host is present in the managed block.

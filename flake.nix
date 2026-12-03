@@ -60,7 +60,6 @@
             php84Packages.composer
             wp-cli
             mariadb
-            caddy
             mailpit
           ];
 

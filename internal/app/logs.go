@@ -109,7 +109,7 @@ func (a *App) FollowLogs(ctx context.Context, query string, services []string, w
 						}
 						if _, werr := io.WriteString(w, line); werr != nil {
 							_ = f.Close()
-							return nil // downstream closed (e.g. broken pipe)
+							return nil //nolint:nilerr // stop following cleanly when downstream closes (broken pipe)
 						}
 					}
 				}

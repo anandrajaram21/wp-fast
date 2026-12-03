@@ -54,7 +54,7 @@ func openCmd(e *env) *cobra.Command {
 				url = res.Site.URL
 			}
 			if !print && !e.json {
-				if err := openBrowser(url); err != nil {
+				if err := openBrowser(cmd.Context(), url); err != nil {
 					return errs.Wrap(err, errs.ProcessFailed, "open browser")
 				}
 			}
@@ -86,7 +86,7 @@ Defaults to the first administrator. Ideal for agents driving a browser.`,
 				return err
 			}
 			if open && !e.json {
-				if err := openBrowser(res.URL); err != nil {
+				if err := openBrowser(cmd.Context(), res.URL); err != nil {
 					return errs.Wrap(err, errs.ProcessFailed, "open browser")
 				}
 			}
@@ -355,7 +355,7 @@ func shellCmd(e *env) *cobra.Command {
 			if sh == "" {
 				sh = "/bin/sh"
 			}
-			c := exec.CommandContext(cmd.Context(), sh)
+			c := exec.CommandContext(cmd.Context(), sh) //nolint:gosec // G702: intentionally launches user's interactive $SHELL
 			c.Dir = s.WebRoot()
 			c.Env = os.Environ()
 			for k, v := range env {

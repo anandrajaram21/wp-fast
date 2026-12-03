@@ -48,7 +48,7 @@ func resolve(docRoot, urlPath, multisite string) resolution {
 	}
 
 	exists := func(p string) bool {
-		_, err := os.Stat(filepath.Join(docRoot, filepath.FromSlash(p)))
+		_, err := os.Stat(filepath.Join(docRoot, filepath.FromSlash(p))) //nolint:gosec // G703: p is path.Clean'd and dot-dot/NUL checked above
 		return err == nil
 	}
 	if multisite == "subdirectory" {
@@ -71,7 +71,7 @@ func resolve(docRoot, urlPath, multisite string) resolution {
 	}
 
 	full := filepath.Join(docRoot, filepath.FromSlash(p))
-	info, err := os.Stat(full)
+	info, err := os.Stat(full) //nolint:gosec // G703: p is path.Clean'd and dot-dot/NUL checked above
 	switch {
 	case err == nil && info.IsDir():
 		if !trailingSlash && p != "/" {
@@ -103,7 +103,7 @@ func resolve(docRoot, urlPath, multisite string) resolution {
 
 func regularFile(docRoot, urlPath string) (string, bool) {
 	full := filepath.Join(docRoot, filepath.FromSlash(urlPath))
-	info, err := os.Stat(full)
+	info, err := os.Stat(full) //nolint:gosec // G703: urlPath cleaned and dot-dot checked in resolve()
 	return full, err == nil && info.Mode().IsRegular()
 }
 

@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"archive/zip"
 	"compress/gzip"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -48,10 +49,14 @@ func extract(archive, dest string, strip int) error {
 			_ = gz.Close()
 			return err
 		}
-		// Verify gzip CRC32/ISIZE trailer.
-		if _, err := io.Copy(io.Discard, gz); err != nil {
+		// Verify gzip CRC32/ISIZE trailer without unbounded read.
+		var trail [1]byte
+		if n, err := gz.Read(trail[:]); n > 0 || (err != nil && !errors.Is(err, io.EOF)) {
 			_ = gz.Close()
-			return fmt.Errorf("%s: %w", archive, err)
+			if err != nil {
+				return fmt.Errorf("%s: %w", archive, err)
+			}
+			return fmt.Errorf("%s: unexpected trailing data after tar stream", archive)
 		}
 		return gz.Close()
 	case strings.HasSuffix(archive, ".tar.xz"):
@@ -100,7 +105,7 @@ func extractTar(r io.Reader, root *os.Root, dest string, strip int) error {
 	var totalBytes int64
 	for {
 		h, err := tr.Next()
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			return nil
 		}
 		if err != nil {
@@ -126,7 +131,8 @@ func extractTar(r io.Reader, root *os.Root, dest string, strip int) error {
 				return err
 			}
 		case tar.TypeReg:
-			n, err := writeFileInRoot(root, rel, tr, os.FileMode(h.Mode)&0o777, maxExtractTotalBytes-totalBytes)
+			mode := os.FileMode(uint32(h.Mode & 0o777)) //nolint:gosec // G115: masked to 9 permission bits
+			n, err := writeFileInRoot(root, rel, tr, mode, maxExtractTotalBytes-totalBytes)
 			if err != nil {
 				return err
 			}
@@ -136,7 +142,7 @@ func extractTar(r io.Reader, root *os.Root, dest string, strip int) error {
 				return fmt.Errorf("archive symlink %q is absolute", h.Name)
 			}
 			p := filepath.Join(dest, rel)
-			resolved := filepath.Join(filepath.Dir(p), h.Linkname)
+			resolved := filepath.Join(filepath.Dir(p), h.Linkname) //nolint:gosec // G305: validated with filepath.IsLocal below
 			relTarget, err := filepath.Rel(dest, resolved)
 			if err != nil || !filepath.IsLocal(relTarget) {
 				return fmt.Errorf("archive symlink %q escapes destination", h.Name)
@@ -223,7 +229,7 @@ func extractZip(archive string, root *os.Root, _ string, strip int) error {
 			mode = 0o644
 		}
 		n, err := writeFileInRoot(root, rel, rc, mode, maxExtractTotalBytes-totalBytes)
-		rc.Close()
+		_ = rc.Close()
 		if err != nil {
 			return err
 		}
@@ -249,16 +255,16 @@ func writeFileInRoot(root *os.Root, rel string, r io.Reader, mode os.FileMode, r
 	}
 	limit := min(remaining, maxExtractFileBytes)
 	if limit < 0 {
-		f.Close()
+		_ = f.Close()
 		return 0, fmt.Errorf("archive exceeds maximum extracted size")
 	}
 	n, err := io.Copy(f, io.LimitReader(r, limit+1))
 	if err != nil {
-		f.Close()
+		_ = f.Close()
 		return n, err
 	}
 	if n > limit {
-		f.Close()
+		_ = f.Close()
 		return n, fmt.Errorf("archive entry %q exceeds size limit", rel)
 	}
 	return n, f.Close()
