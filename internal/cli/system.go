@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -18,7 +17,6 @@ import (
 	"github.com/anandrajaram21/wp-fast/internal/errs"
 	"github.com/anandrajaram21/wp-fast/internal/output"
 	"github.com/anandrajaram21/wp-fast/internal/paths"
-	"github.com/anandrajaram21/wp-fast/internal/runtime"
 )
 
 func setupCmd(e *env) *cobra.Command {
@@ -84,7 +82,13 @@ func uninstallCmd(e *env) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return e.out.Result(r, func(w io.Writer) { renderReport(w, r) })
+			if err := e.out.Result(r, func(w io.Writer) { renderReport(w, r) }); err != nil {
+				return err
+			}
+			if !r.OK {
+				return &exitError{code: errs.ExitCode(errs.New(errs.SetupRequired, ""))}
+			}
+			return nil
 		},
 	}
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "don't ask for confirmation")
@@ -146,12 +150,14 @@ func daemonCmd(e *env) *cobra.Command {
 			}
 			return e.out.Result(st, func(w io.Writer) {
 				output.KV(w, [][2]string{{"Version", st.Version}, {"PID", fmt.Sprint(st.PID)}, {"Started", st.StartedAt.Local().Format("2006-01-02 15:04:05")}, {"Ports", fmt.Sprintf("http %d, https %d", st.HTTPPort, st.HTTPSPort)}, {"Mailpit", st.Mailpit}})
-				fmt.Fprintln(w)
-				rows := [][]string{}
-				for _, s := range st.Sites {
-					rows = append(rows, []string{s.Name, s.State, s.PHP, s.DB})
+				if len(st.Sites) > 0 {
+					fmt.Fprintln(w)
+					rows := make([][]string, 0, len(st.Sites))
+					for _, s := range st.Sites {
+						rows = append(rows, []string{s.Name, s.State, s.PHP, s.DB})
+					}
+					output.Table(w, []string{"SITE", "STATE", "PHP", "DB"}, rows)
 				}
-				output.Table(w, []string{"SITE", "STATE", "PHP", "DB"}, rows)
 			})
 		},
 	}
@@ -180,13 +186,17 @@ func daemonCmd(e *env) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if _, err := a.Daemon.Status(cmd.Context()); err != nil {
-				return e.out.Result(map[string]bool{"stopped": true}, func(w io.Writer) { fmt.Fprintln(w, "daemon is not running") })
-			}
-			if err := a.Daemon.Shutdown(cmd.Context(), false); err != nil {
+			wasRunning, err := a.DaemonStop(cmd.Context())
+			if err != nil {
 				return err
 			}
-			return e.out.Result(map[string]bool{"stopped": true}, func(w io.Writer) { fmt.Fprintln(w, "✓ daemon stopped") })
+			return e.out.Result(map[string]bool{"stopped": true, "was_running": wasRunning}, func(w io.Writer) {
+				if !wasRunning {
+					fmt.Fprintln(w, "daemon is not running")
+					return
+				}
+				fmt.Fprintln(w, "✓ daemon stopped")
+			})
 		},
 	}
 	restart := &cobra.Command{
@@ -198,12 +208,7 @@ func daemonCmd(e *env) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if _, err := a.Daemon.Status(cmd.Context()); err == nil {
-				if err := a.Daemon.Shutdown(cmd.Context(), true); err != nil {
-					return err
-				}
-			}
-			st, err := a.Daemon.Ensure(cmd.Context(), e.out.Progress)
+			st, err := a.DaemonRestart(cmd.Context())
 			if err != nil {
 				return err
 			}
@@ -297,36 +302,37 @@ func runtimeCmd(e *env) *cobra.Command {
 		Short: "Manage downloaded PHP, MySQL, MariaDB, Mailpit and WP-CLI versions",
 	}
 	list := &cobra.Command{
-		Use:   "list",
-		Short: "List installed and available runtimes",
-		Args:  cobra.NoArgs,
+		Use:     "list",
+		Aliases: []string{"ls"},
+		Short:   "List installed and available runtimes",
+		Args:    cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			a, err := e.app()
 			if err != nil {
 				return err
 			}
-			installed, err := a.Runtimes.List()
+			res, err := a.RuntimesList()
 			if err != nil {
 				return err
 			}
-			available := map[string][]string{}
-			for _, k := range []runtime.Kind{runtime.KindPHP, runtime.KindMySQL, runtime.KindMariaDB} {
-				available[string(k)] = runtime.Available(k)
-			}
-			return e.out.Result(map[string]any{"installed": installed, "available": available}, func(w io.Writer) {
-				rows := [][]string{}
-				for _, i := range installed {
-					rows = append(rows, []string{string(i.Kind), i.Version, tildePath(i.Path)})
+			return e.out.Result(res, func(w io.Writer) {
+				if len(res.Installed) == 0 {
+					fmt.Fprintln(w, "No managed runtimes downloaded yet.")
+				} else {
+					rows := make([][]string, 0, len(res.Installed))
+					for _, i := range res.Installed {
+						rows = append(rows, []string{string(i.Kind), i.Version, tildePath(i.Path)})
+					}
+					output.Table(w, []string{"KIND", "VERSION", "PATH"}, rows)
 				}
-				output.Table(w, []string{"KIND", "VERSION", "PATH"}, rows)
 				fmt.Fprintln(w)
-				keys := make([]string, 0, len(available))
-				for k := range available {
+				keys := make([]string, 0, len(res.Available))
+				for k := range res.Available {
 					keys = append(keys, k)
 				}
 				sort.Strings(keys)
 				for _, k := range keys {
-					fmt.Fprintf(w, "available %-8s %s\n", k, strings.Join(available[k], ", "))
+					fmt.Fprintf(w, "available %-8s %s\n", k, strings.Join(res.Available[k], ", "))
 				}
 			})
 		},
@@ -345,53 +351,36 @@ func runtimeCmd(e *env) *cobra.Command {
 			if len(args) == 2 {
 				version = args[1]
 			}
-			var res any
-			switch runtime.Kind(args[0]) {
-			case runtime.KindPHP:
-				res, err = a.Runtimes.PHP(cmd.Context(), defaultStr(version, a.Config.DefaultPHP))
-			case runtime.KindMySQL, runtime.KindMariaDB:
-				spec := args[0]
-				if version != "" {
-					spec += ":" + version
-				}
-				res, err = a.Runtimes.Database(cmd.Context(), mustSpec(spec))
-			case runtime.KindMailpit:
-				res, err = a.Runtimes.Mailpit(cmd.Context())
-			case runtime.KindWPCLI:
-				res, err = a.Runtimes.WPCLI(cmd.Context())
-			default:
-				return errs.New(errs.InvalidInput, "unknown runtime %q", args[0]).WithHint("use php, mysql, mariadb, mailpit or wp-cli")
-			}
+			res, err := a.RuntimeInstall(cmd.Context(), args[0], version)
 			if err != nil {
 				return err
 			}
 			return e.out.Result(res, func(w io.Writer) { fmt.Fprintf(w, "✓ %s installed\n", args[0]) })
 		},
 	}
+	var rmYes bool
 	remove := &cobra.Command{
-		Use:   "remove <kind> <version>",
-		Short: "Delete a downloaded runtime",
-		Args:  cobra.ExactArgs(2),
+		Use:     "remove <kind> <version>",
+		Aliases: []string{"rm"},
+		Short:   "Delete a downloaded runtime",
+		Args:    cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := confirm(fmt.Sprintf("Delete downloaded runtime %s %s?", args[0], args[1]), rmYes); err != nil {
+				return err
+			}
 			a, err := e.app()
 			if err != nil {
 				return err
 			}
-			if err := a.Runtimes.Remove(cmd.Context(), runtime.Kind(args[0]), args[1]); err != nil {
+			if err := a.RuntimeRemove(cmd.Context(), args[0], args[1]); err != nil {
 				return err
 			}
 			return e.out.Result(map[string]string{"removed": args[0] + " " + args[1]}, func(w io.Writer) { fmt.Fprintf(w, "✓ removed %s %s\n", args[0], args[1]) })
 		},
 	}
+	remove.Flags().BoolVarP(&rmYes, "yes", "y", false, "don't ask for confirmation")
 	cmd.AddCommand(list, install, remove)
 	return cmd
-}
-
-func defaultStr(v, d string) string {
-	if v == "" {
-		return d
-	}
-	return v
 }
 
 func agentCmd(e *env) *cobra.Command {
@@ -399,6 +388,7 @@ func agentCmd(e *env) *cobra.Command {
 		Use:   "agent",
 		Short: "Set up AI coding agents (skill, AGENTS.md, MCP config)",
 	}
+	var force bool
 	install := &cobra.Command{
 		Use:   "install [site]",
 		Short: "Write AGENTS.md, CLAUDE.md, .mcp.json and the wpf skill into a site",
@@ -408,7 +398,7 @@ func agentCmd(e *env) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			res, err := a.InstallAgentFiles(e.siteArg(args), false)
+			res, err := a.InstallAgentFiles(e.siteArg(args), force)
 			if err != nil {
 				return err
 			}
@@ -422,13 +412,15 @@ func agentCmd(e *env) *cobra.Command {
 			})
 		},
 	}
+	install.Flags().BoolVar(&force, "force", false, "overwrite existing AGENTS.md, CLAUDE.md and .mcp.json")
 	skill := &cobra.Command{
 		Use:   "skill",
 		Short: "Print the wpf agent skill (SKILL.md)",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			_, err := os.Stdout.Write(app.Skill())
-			return err
+			return e.out.Result(map[string]string{"skill": string(app.Skill())}, func(w io.Writer) {
+				_, _ = w.Write(app.Skill())
+			})
 		},
 	}
 	cmd.AddCommand(install, skill)
@@ -462,21 +454,45 @@ func schemaCmd(e *env) *cobra.Command {
 				Usage     string `json:"usage"`
 			}
 			type command struct {
-				Path    string   `json:"path"`
-				Usage   string   `json:"usage"`
-				Short   string   `json:"short"`
-				Aliases []string `json:"aliases,omitempty"`
-				Example string   `json:"example,omitempty"`
-				Flags   []flag   `json:"flags,omitempty"`
+				Path               string   `json:"path"`
+				Group              string   `json:"group,omitempty"`
+				Usage              string   `json:"usage"`
+				Short              string   `json:"short"`
+				Long               string   `json:"long,omitempty"`
+				Aliases            []string `json:"aliases,omitempty"`
+				Example            string   `json:"example,omitempty"`
+				DisableFlagParsing bool     `json:"disable_flag_parsing,omitempty"`
+				Interactive        bool     `json:"interactive,omitempty"`
+				Flags              []flag   `json:"flags,omitempty"`
+			}
+			interactiveCmds := map[string]bool{
+				"wpf shell":      true,
+				"wpf db shell":   true,
+				"wpf daemon run": true,
+				"wpf mcp":        true,
 			}
 			var cmds []command
-			var walk func(c *cobra.Command)
-			walk = func(c *cobra.Command) {
+			var walk func(c *cobra.Command, group string)
+			walk = func(c *cobra.Command, group string) {
 				if c.Hidden || c.Name() == "help" || c.Name() == "completion" {
 					return
 				}
-				if c.Runnable() {
-					cc := command{Path: c.CommandPath(), Usage: c.UseLine(), Short: c.Short, Aliases: c.Aliases, Example: c.Example}
+				if c.GroupID != "" {
+					group = c.GroupID
+				}
+				if c.Runnable() && c != cmd.Root() {
+					p := c.CommandPath()
+					cc := command{
+						Path:               p,
+						Group:              group,
+						Usage:              c.UseLine(),
+						Short:              c.Short,
+						Long:               c.Long,
+						Aliases:            c.Aliases,
+						Example:            c.Example,
+						DisableFlagParsing: c.DisableFlagParsing,
+						Interactive:        interactiveCmds[p],
+					}
 					c.NonInheritedFlags().VisitAll(func(f *pflag.Flag) {
 						if f.Hidden || f.Name == "help" {
 							return
@@ -486,19 +502,28 @@ func schemaCmd(e *env) *cobra.Command {
 					cmds = append(cmds, cc)
 				}
 				for _, sub := range c.Commands() {
-					walk(sub)
+					walk(sub, group)
 				}
 			}
-			walk(cmd.Root())
+			walk(cmd.Root(), "")
 			var global []flag
 			cmd.Root().PersistentFlags().VisitAll(func(f *pflag.Flag) {
 				global = append(global, flag{Name: f.Name, Shorthand: f.Shorthand, Type: f.Value.Type(), Default: f.DefValue, Usage: f.Usage})
 			})
-			return output.WriteJSON(os.Stdout, map[string]any{
+			exitCodes := map[string]int{"success": 0}
+			for code, n := range errs.ExitCodes() {
+				exitCodes[string(code)] = n
+			}
+			return output.WriteJSON(e.out.Out, map[string]any{
 				"version":      buildinfo.String(),
 				"global_flags": global,
+				"env_vars": map[string]string{
+					"WPF_HOME":           "override wpf state directory (default ~/.wpf)",
+					"WPF_JSON":           "set to 1 to force JSON output on all commands",
+					"WPF_NONINTERACTIVE": "set to 1 to disable interactive prompts",
+				},
 				"commands":     cmds,
-				"exit_codes":   errs.ExitCodes(),
+				"exit_codes":   exitCodes,
 				"error_format": `{"error": {"code": "<code>", "message": "...", "hint": "..."}}`,
 			})
 		},
@@ -524,14 +549,13 @@ func mcpCmd(e *env) *cobra.Command {
 lifecycle, WP-CLI, PHP eval, SQL, search-replace, login links, captured mail
 and logs.
 
-Register it with Claude Code:   claude mcp add wpf -- wpf mcp
+Register it with Claude Code:   claude mcp add --scope user wpf -- wpf mcp
 Other clients:                  wpf mcp config`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return serveMCP(cmd, e)
 		},
 	}
-	var client string
 	cfg := &cobra.Command{
 		Use:   "config",
 		Short: "Print MCP client configuration for wpf",
@@ -539,32 +563,30 @@ Other clients:                  wpf mcp config`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			exe := selfPath()
 			snippet := map[string]any{"mcpServers": map[string]any{"wpf": map[string]any{"command": exe, "args": []string{"mcp"}}}}
-			if e.json {
-				return output.WriteJSON(os.Stdout, snippet)
-			}
-			fmt.Printf("Claude Code:\n  claude mcp add --scope user wpf -- %s mcp\n\n", exe)
-			fmt.Printf("Codex (~/.codex/config.toml):\n  [mcp_servers.wpf]\n  command = %q\n  args = [\"mcp\"]\n\n", exe)
-			fmt.Println("Cursor (~/.cursor/mcp.json), Claude Desktop and others:")
-			return output.WriteJSON(os.Stdout, snippet)
+			return e.out.Result(snippet, func(w io.Writer) {
+				fmt.Fprintf(w, "Claude Code:\n  claude mcp add --scope user wpf -- %s mcp\n\n", exe)
+				fmt.Fprintf(w, "Codex (~/.codex/config.toml):\n  [mcp_servers.wpf]\n  command = %q\n  args = [\"mcp\"]\n\n", exe)
+				fmt.Fprintln(w, "Cursor (~/.cursor/mcp.json), Claude Desktop and others:")
+				_ = output.WriteJSON(w, snippet)
+			})
 		},
 	}
-	cfg.Flags().StringVar(&client, "client", "", "unused; all formats are printed")
-	_ = cfg.Flags().MarkHidden("client")
 	install := &cobra.Command{
 		Use:   "install",
 		Short: "Register wpf with Claude Code (user scope)",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			claude, err := exec.LookPath("claude")
+			a, err := e.app()
 			if err != nil {
-				return errs.New(errs.NotFound, "the claude CLI was not found").WithHint("run `wpf mcp config` for manual configuration")
+				return err
 			}
-			c := exec.CommandContext(cmd.Context(), claude, "mcp", "add", "--scope", "user", "wpf", "--", selfPath(), "mcp")
-			c.Stdout, c.Stderr = os.Stderr, os.Stderr
-			if err := c.Run(); err != nil {
-				return errs.Wrap(err, errs.ProcessFailed, "claude mcp add")
+			detail, err := a.InstallMCPClaude(cmd.Context())
+			if err != nil {
+				return err
 			}
-			return e.out.Result(map[string]bool{"installed": true}, func(w io.Writer) { fmt.Fprintln(w, "✓ wpf MCP server registered with Claude Code") })
+			return e.out.Result(map[string]any{"installed": true, "detail": detail}, func(w io.Writer) {
+				fmt.Fprintln(w, "✓ wpf MCP server registered with Claude Code")
+			})
 		},
 	}
 	cmd.AddCommand(cfg, install)

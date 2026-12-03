@@ -35,10 +35,12 @@ func confirm(question string, yes bool) error {
 }
 
 // boolFlag parses tri-state boolean flags ("", true, false, on, off).
-func boolFlag(name, v string) (*bool, error) {
-	switch strings.ToLower(v) {
-	case "":
+// When changed is true, an empty value is rejected as InvalidInput.
+func boolFlag(name, v string, changed bool) (*bool, error) {
+	if !changed && v == "" {
 		return nil, nil
+	}
+	switch strings.ToLower(strings.TrimSpace(v)) {
 	case "true", "on", "yes", "1":
 		t := true
 		return &t, nil
@@ -46,5 +48,5 @@ func boolFlag(name, v string) (*bool, error) {
 		f := false
 		return &f, nil
 	}
-	return nil, errs.New(errs.InvalidInput, "--%s must be on or off", name)
+	return nil, errs.New(errs.InvalidInput, "--%s must be on or off", name).WithHint("use --%s on or --%s off", name, name)
 }

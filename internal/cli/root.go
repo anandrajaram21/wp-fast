@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"strings"
@@ -58,11 +59,36 @@ func interactive() bool {
 
 // Execute runs the CLI and returns the process exit code.
 func Execute() int {
+	return executeArgs(os.Args[1:], os.Stdout, os.Stderr)
+}
+
+func executeArgs(args []string, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	e := &env{}
+	e := &env{
+		json: os.Getenv("WPF_JSON") == "1",
+	}
 	root := newRoot(e)
+	root.SetArgs(args)
+	root.SetOut(stdout)
+	root.SetErr(stderr)
+	// Handle --version / -v cleanly so --json / WPF_JSON=1 is honored.
+	root.Flags().BoolP("version", "v", false, "print the wpf version")
+	origRunE := root.RunE
+	root.RunE = func(cmd *cobra.Command, args []string) error {
+		if v, _ := cmd.Flags().GetBool("version"); v {
+			ver := buildinfo.String()
+			return e.out.Result(map[string]string{"version": ver}, func(w io.Writer) {
+				fmt.Fprintln(w, "wpf "+ver)
+			})
+		}
+		if origRunE != nil {
+			return origRunE(cmd, args)
+		}
+		return cmd.Help()
+	}
+
 	cmd, err := root.ExecuteContextC(ctx)
 	if err == nil {
 		return 0
@@ -72,7 +98,7 @@ func Execute() int {
 		return exit.code
 	}
 	if e.out == nil {
-		e.out = output.New(e.json, e.quiet)
+		e.out = &output.Printer{JSON: e.json, Quiet: e.quiet, Out: stdout, Err: stderr}
 	}
 	if !isStructured(err) && isUsageError(err) && cmd != nil {
 		err = errs.New(errs.Usage, "%s", err.Error()).WithHint("see `%s --help`", cmd.CommandPath())
@@ -84,7 +110,18 @@ func Execute() int {
 // isUsageError recognizes cobra's argument and command validation errors.
 func isUsageError(err error) bool {
 	msg := err.Error()
-	for _, p := range []string{"unknown command", "unknown flag", "unknown shorthand", "accepts ", "requires at least", "requires at most", "invalid argument", "flag needs"} {
+	for _, p := range []string{
+		"unknown command",
+		"unknown flag",
+		"unknown shorthand",
+		"accepts ",
+		"requires at least",
+		"requires at most",
+		"invalid argument",
+		"flag needs",
+		"required flag(s)",
+		"if any flags in the group",
+	} {
 		if strings.HasPrefix(msg, p) {
 			return true
 		}
@@ -117,21 +154,20 @@ Get started:
   wpf setup            one-time: trusted HTTPS + hosts access (asks for your password once)
   wpf create mysite    new site at ./mysite, served at https://mysite.local
   wpf login            open wp-admin without a password`,
-		Version:       buildinfo.String(),
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		PersistentPreRun: func(cmd *cobra.Command, args []string) {
 			if os.Getenv("WPF_JSON") == "1" {
 				e.json = true
 			}
-			e.out = output.New(e.json, e.quiet)
+			e.out = &output.Printer{JSON: e.json, Quiet: e.quiet, Out: cmd.OutOrStdout(), Err: cmd.ErrOrStderr()}
 		},
 	}
 	root.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error {
 		return errs.New(errs.Usage, "%s", err.Error()).WithHint("see `%s --help`", cmd.CommandPath())
 	})
 	pf := root.PersistentFlags()
-	pf.BoolVar(&e.json, "json", false, "print machine-readable JSON to stdout (also WPF_JSON=1)")
+	pf.BoolVar(&e.json, "json", e.json, "print machine-readable JSON to stdout (also WPF_JSON=1)")
 	pf.BoolVarP(&e.quiet, "quiet", "q", false, "suppress progress output on stderr")
 	pf.StringVarP(&e.site, "site", "s", "", "site name, domain, id or path (default: site containing the current directory)")
 

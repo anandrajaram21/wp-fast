@@ -41,8 +41,8 @@ func (f *createFlags) register(cmd *cobra.Command, full bool) {
 	fl.BoolVar(&f.opts.NoAgentFiles, "no-agent-files", false, "don't write AGENTS.md, CLAUDE.md, .mcp.json and the wpf skill")
 }
 
-func (f *createFlags) options() (app.CreateOptions, error) {
-	h, err := boolFlag("https", f.https)
+func (f *createFlags) options(cmd *cobra.Command) (app.CreateOptions, error) {
+	h, err := boolFlag("https", f.https, cmd.Flags().Changed("https"))
 	if err != nil {
 		return f.opts, err
 	}
@@ -80,11 +80,15 @@ becomes the name). The site is served at https://<name>.local.`,
 			if err != nil {
 				return err
 			}
-			o, err := f.options()
+			o, err := f.options(cmd)
 			if err != nil {
 				return err
 			}
-			if strings.ContainsAny(args[0], "/~") || args[0] == "." {
+			if strings.ContainsAny(args[0], "/") || strings.HasPrefix(args[0], "~") || args[0] == "." || args[0] == ".." {
+				if o.Dir != "" {
+					return errs.New(errs.Usage, "cannot pass both a path argument (%q) and --dir", args[0]).
+						WithHint("pass a site name with --dir, or pass the path alone")
+				}
 				o.Dir = args[0]
 			} else {
 				o.Name = args[0]
@@ -125,7 +129,7 @@ a wpf.json.`,
 			if err != nil {
 				return err
 			}
-			o, err := f.options()
+			o, err := f.options(cmd)
 			if err != nil {
 				return err
 			}
@@ -161,7 +165,7 @@ the new site's URL.`,
 			if err != nil {
 				return err
 			}
-			o, err := f.options()
+			o, err := f.options(cmd)
 			if err != nil {
 				return err
 			}
@@ -284,6 +288,10 @@ func lifecycleCmd(e *env, use, short string, run func(a *app.App, cmd *cobra.Com
 			}
 			renderWarnings(e.out, res.Warnings)
 			return e.out.Result(res, func(w io.Writer) {
+				if res.Site.Status == "stopped" {
+					fmt.Fprintf(w, "✓ %s %s (%dms)\n", res.Site.Name, res.Site.Status, time.Since(started).Milliseconds())
+					return
+				}
 				fmt.Fprintf(w, "✓ %s %s (%dms)  %s\n", res.Site.Name, res.Site.Status, time.Since(started).Milliseconds(), res.Site.URL)
 			})
 		},
@@ -312,6 +320,10 @@ func stopCmd(e *env) *cobra.Command {
 		if !all {
 			return run(cmd, args)
 		}
+		if e.siteArg(args) != "" {
+			return errs.New(errs.Usage, "cannot combine --all with a site argument or --site").
+				WithHint("pass either a site name or --all, not both")
+		}
 		a, err := e.app()
 		if err != nil {
 			return err
@@ -338,18 +350,19 @@ func deleteCmd(e *env) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			s, err := a.Site(e.siteArg(args))
+			// Look up via Registry.Find so missing/corrupt sites can still be deleted.
+			entry, err := a.Registry.Find(e.siteArg(args), a.Cwd)
 			if err != nil {
 				return err
 			}
-			q := fmt.Sprintf("Delete site %s and ALL files in %s?", s.Name, s.Path)
+			q := fmt.Sprintf("Delete site %s and ALL files in %s?", entry.Name, entry.Path)
 			if keep {
-				q = fmt.Sprintf("Unregister site %s (files in %s are kept)?", s.Name, s.Path)
+				q = fmt.Sprintf("Unregister site %s (files in %s are kept)?", entry.Name, entry.Path)
 			}
 			if err := confirm(q, yes); err != nil {
 				return err
 			}
-			res, err := a.Delete(cmd.Context(), s.ID, keep)
+			res, err := a.Delete(cmd.Context(), entry.ID, keep)
 			if err != nil {
 				return err
 			}
@@ -400,11 +413,8 @@ or HTTPS setting changes; changing the database engine/version migrates the data
 			if cmd.Flags().Changed("alias") {
 				o.Aliases = &aliases
 			}
-			if o.HTTPS, err = boolFlag("https", https); err != nil {
+			if o.HTTPS, err = boolFlag("https", https, cmd.Flags().Changed("https")); err != nil {
 				return err
-			}
-			if o == (app.SetOptions{}) {
-				return errs.New(errs.Usage, "nothing to change").WithHint("pass --php, --domain, --https, --db or --alias")
 			}
 			res, err := a.Set(cmd.Context(), e.siteArg(args), o)
 			if err != nil {
@@ -428,6 +438,52 @@ func blueprintCmd(e *env) *cobra.Command {
 		Short: "Save sites as reusable templates",
 		Long:  "Blueprints are saved sites (files + database). Create new sites from them with `wpf create <name> --blueprint <blueprint>`.",
 	}
+	var bpYes bool
+	bpDel := &cobra.Command{
+		Use:     "delete <name>",
+		Aliases: []string{"rm"},
+		Short:   "Delete a blueprint",
+		Args:    cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := confirm(fmt.Sprintf("Delete blueprint %q?", args[0]), bpYes); err != nil {
+				return err
+			}
+			a, err := e.app()
+			if err != nil {
+				return err
+			}
+			if err := a.DeleteBlueprint(args[0]); err != nil {
+				return err
+			}
+			return e.out.Result(map[string]any{"deleted": args[0]}, func(w io.Writer) { fmt.Fprintf(w, "✓ deleted blueprint %s\n", args[0]) })
+		},
+	}
+	bpDel.Flags().BoolVarP(&bpYes, "yes", "y", false, "don't ask for confirmation")
+	bpList := &cobra.Command{
+		Use:     "list",
+		Aliases: []string{"ls"},
+		Short:   "List blueprints",
+		Args:    cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			a, err := e.app()
+			if err != nil {
+				return err
+			}
+			bps, err := a.Blueprints()
+			if err != nil {
+				return err
+			}
+			return e.out.Result(map[string]any{"blueprints": bps}, func(w io.Writer) {
+				if len(bps) == 0 {
+					fmt.Fprintln(w, "No blueprints. Save one with `wpf blueprint save <site> <name>`.")
+					return
+				}
+				for _, b := range bps {
+					fmt.Fprintf(w, "%-24s %6.1f MB  %s\n", b.Name, float64(b.Bytes)/1e6, b.Created.Local().Format("2006-01-02 15:04"))
+				}
+			})
+		},
+	}
 	cmd.AddCommand(&cobra.Command{
 		Use:   "save <site> <name>",
 		Short: "Save a site as a blueprint",
@@ -443,42 +499,6 @@ func blueprintCmd(e *env) *cobra.Command {
 			}
 			return e.out.Result(bp, func(w io.Writer) { fmt.Fprintf(w, "✓ saved blueprint %s\n", bp.Name) })
 		},
-	}, &cobra.Command{
-		Use:   "list",
-		Short: "List blueprints",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			a, err := e.app()
-			if err != nil {
-				return err
-			}
-			bps, err := a.Blueprints()
-			if err != nil {
-				return err
-			}
-			return e.out.Result(map[string]any{"blueprints": bps}, func(w io.Writer) {
-				if len(bps) == 0 {
-					fmt.Fprintln(w, "No blueprints. Save one with `wpf blueprint save <site> <name>`.")
-				}
-				for _, b := range bps {
-					fmt.Fprintf(w, "%-24s %6.1f MB  %s\n", b.Name, float64(b.Bytes)/1e6, b.Created.Format("2006-01-02 15:04"))
-				}
-			})
-		},
-	}, &cobra.Command{
-		Use:   "delete <name>",
-		Short: "Delete a blueprint",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			a, err := e.app()
-			if err != nil {
-				return err
-			}
-			if err := a.DeleteBlueprint(args[0]); err != nil {
-				return err
-			}
-			return e.out.Result(map[string]any{"deleted": args[0]}, func(w io.Writer) { fmt.Fprintf(w, "✓ deleted blueprint %s\n", args[0]) })
-		},
-	})
+	}, bpList, bpDel)
 	return cmd
 }

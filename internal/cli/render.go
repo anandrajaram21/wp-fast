@@ -16,12 +16,17 @@ func renderSite(w io.Writer, s *app.SiteInfo) {
 	if s.Error != "" {
 		status += " (" + s.Error + ")"
 	}
-	db := fmt.Sprintf("%s %s on 127.0.0.1:%d (user %s, password %s, database %s)", s.Database.Engine, s.Database.Version, s.Database.Port, s.Database.User, s.Database.Password, s.Database.Name)
-	output.KV(w, [][2]string{
+	host := s.Database.Host
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	db := fmt.Sprintf("%s %s on %s:%d (user %s, password %s, database %s)", s.Database.Engine, s.Database.Version, host, s.Database.Port, s.Database.User, s.Database.Password, s.Database.Name)
+	pairs := [][2]string{
 		{"Name", s.Name},
 		{"Status", status},
 		{"URL", s.URL},
 		{"Admin", s.AdminURL},
+		{"Aliases", strings.Join(s.Aliases, ", ")},
 		{"Path", s.Path},
 		{"Web root", s.WebRoot},
 		{"WordPress", s.WordPress},
@@ -29,7 +34,11 @@ func renderSite(w io.Writer, s *app.SiteInfo) {
 		{"Database", db},
 		{"Multisite", s.Multisite},
 		{"Mail", s.MailURL},
-	})
+	}
+	if len(s.Logs) > 0 {
+		pairs = append(pairs, [2]string{"Logs", tildePath(strings.TrimSuffix(s.Logs["php"], "/php-error.log"))})
+	}
+	output.KV(w, pairs)
 }
 
 func renderWarnings(o *output.Printer, warnings []string) {

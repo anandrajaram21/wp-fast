@@ -28,16 +28,25 @@ type LoginInput struct {
 }
 
 func registerWPTools(s *mcp.Server, a *app.App) {
-	tool(s, "wp_cli", "Run WP-CLI", "Run any WP-CLI command against a site and capture stdout/stderr/exit code. Prefer --format=json where supported.", mutating,
+	tool(s, "wp_cli", "Run WP-CLI", "Run any WP-CLI command against a site and capture stdout/stderr/exit code. Prefer --format=json where supported.", openWorldDestructive,
 		func(ctx context.Context, in WPCLIInput) (*app.WPOutput, error) {
+			if err := requireSite(in.Site); err != nil {
+				return nil, err
+			}
 			return a.WPCapture(ctx, in.Site, in.Args)
 		})
-	tool(s, "php_eval", "Run PHP in WordPress", "Execute PHP code inside the loaded WordPress environment (all WP functions available) and return its output.", mutating,
+	tool(s, "php_eval", "Run PHP in WordPress", "Execute PHP code inside the loaded WordPress environment (all WP functions available) and return its output.", openWorldDestructive,
 		func(ctx context.Context, in EvalInput) (*app.WPOutput, error) {
+			if err := requireSite(in.Site); err != nil {
+				return nil, err
+			}
 			return a.EvalPHP(ctx, in.Site, in.Code)
 		})
 	tool(s, "login_url", "Admin login link", "Create a one-time URL (valid 5 minutes) that logs a browser into wp-admin. Open it with a browser tool.", mutating,
 		func(ctx context.Context, in LoginInput) (*app.LoginResult, error) {
+			if err := requireSite(in.Site); err != nil {
+				return nil, err
+			}
 			return a.Login(ctx, in.Site, in.User, in.Redirect)
 		})
 }

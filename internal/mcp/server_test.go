@@ -66,24 +66,35 @@ func TestToolsListed(t *testing.T) {
 	for _, tl := range res.Tools {
 		got[tl.Name] = tl
 	}
-	for _, name := range []string{
-		"site_list", "site_info", "site_create", "site_start", "site_stop", "site_restart", "site_delete",
+	wantTools := []string{
+		"site_list", "site_info", "site_create", "site_init", "site_start", "site_stop", "site_restart", "site_delete",
 		"site_clone", "site_export", "site_import", "site_set", "wp_cli", "php_eval", "db_query", "db_execute",
 		"db_tables", "db_schema", "db_export", "db_import", "search_replace", "login_url", "mail_list",
-		"mail_read", "mail_clear", "logs", "doctor", "blueprint_list", "blueprint_save",
-	} {
+		"mail_read", "mail_clear", "logs", "doctor", "blueprint_list", "blueprint_save", "blueprint_delete",
+		"runtime_list", "config_get", "config_set", "daemon_status",
+	}
+	for _, name := range wantTools {
 		if got[name] == nil {
 			t.Errorf("tool %s not listed", name)
 		}
 	}
-	if len(got) != 28 {
-		t.Errorf("got %d tools, want 28", len(got))
+	if len(got) != len(wantTools) {
+		t.Errorf("got %d tools, want %d", len(got), len(wantTools))
 	}
-	if a := got["db_query"].Annotations; a == nil || !a.ReadOnlyHint {
-		t.Error("db_query should be read-only")
+	if a := got["db_query"].Annotations; a == nil || !a.ReadOnlyHint || !a.IdempotentHint {
+		t.Error("db_query should be read-only and idempotent")
+	}
+	if a := got["site_start"].Annotations; a == nil || !a.IdempotentHint || a.DestructiveHint == nil || *a.DestructiveHint {
+		t.Error("site_start should be idempotent and non-destructive")
 	}
 	if a := got["site_delete"].Annotations; a == nil || a.DestructiveHint == nil || !*a.DestructiveHint {
 		t.Error("site_delete should be destructive")
+	}
+	for _, name := range []string{"wp_cli", "php_eval"} {
+		a := got[name].Annotations
+		if a == nil || a.DestructiveHint == nil || !*a.DestructiveHint || a.OpenWorldHint == nil || !*a.OpenWorldHint {
+			t.Errorf("%s should be destructive and open-world", name)
+		}
 	}
 }
 
@@ -109,10 +120,62 @@ func TestSiteInfoNotFound(t *testing.T) {
 	}
 }
 
+func TestEmptySiteRejected(t *testing.T) {
+	cs := connect(t)
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+	}{
+		{"site_info", map[string]any{"site": ""}},
+		{"site_start", map[string]any{"site": "  "}},
+		{"db_query", map[string]any{"site": "", "sql": "SELECT 1"}},
+		{"wp_cli", map[string]any{"site": "", "args": []string{"core", "version"}}},
+		{"logs", map[string]any{"site": ""}},
+	} {
+		if code := errorCode(t, call(t, cs, tc.name, tc.args)); code != "invalid_input" {
+			t.Errorf("%s with empty site: code = %q, want invalid_input", tc.name, code)
+		}
+	}
+}
+
 func TestSiteDeleteRequiresConfirm(t *testing.T) {
 	cs := connect(t)
 	if code := errorCode(t, call(t, cs, "site_delete", map[string]any{"site": "x", "confirm": false})); code != "invalid_input" {
 		t.Fatalf("code = %q, want invalid_input", code)
+	}
+}
+
+func TestMailClearAllRequiresConfirm(t *testing.T) {
+	cs := connect(t)
+	if code := errorCode(t, call(t, cs, "mail_clear", map[string]any{})); code != "invalid_input" {
+		t.Fatalf("code = %q, want invalid_input", code)
+	}
+}
+
+func TestBlueprintDeleteRequiresConfirm(t *testing.T) {
+	cs := connect(t)
+	if code := errorCode(t, call(t, cs, "blueprint_delete", map[string]any{"name": "base", "confirm": false})); code != "invalid_input" {
+		t.Fatalf("code = %q, want invalid_input", code)
+	}
+}
+
+func TestNegativeLimitsRejected(t *testing.T) {
+	cs := connect(t)
+	if code := errorCode(t, call(t, cs, "db_query", map[string]any{"site": "demo", "sql": "SELECT 1", "limit": -5})); code != "invalid_input" {
+		t.Fatalf("db_query negative limit: code = %q, want invalid_input", code)
+	}
+	if code := errorCode(t, call(t, cs, "logs", map[string]any{"site": "demo", "lines": -1})); code != "invalid_input" {
+		t.Fatalf("logs negative lines: code = %q, want invalid_input", code)
+	}
+}
+
+func TestReadOnlySystemTools(t *testing.T) {
+	cs := connect(t)
+	for _, name := range []string{"blueprint_list", "runtime_list", "config_get", "daemon_status"} {
+		res := call(t, cs, name, map[string]any{})
+		if res.IsError {
+			t.Errorf("%s failed: %+v", name, res.Content)
+		}
 	}
 }
 

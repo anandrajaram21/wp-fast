@@ -6,6 +6,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -37,25 +38,41 @@ func Serve(ctx context.Context, a *app.App, version string) error {
 	return NewServer(a, version).Run(ctx, &mcp.StdioTransport{})
 }
 
-// hints describes a tool's side effects.
+// hints describes a tool's side effects for MCP tool annotations.
 type hints int
 
 const (
 	readOnly hints = iota
+	idempotent
 	mutating
+	openWorldMutating
 	destructive
+	openWorldDestructive
 )
 
 func annotations(h hints, title string) *mcp.ToolAnnotations {
 	t, f := true, false
 	switch h {
 	case readOnly:
-		return &mcp.ToolAnnotations{Title: title, ReadOnlyHint: true, OpenWorldHint: &f}
+		return &mcp.ToolAnnotations{Title: title, ReadOnlyHint: true, IdempotentHint: true, OpenWorldHint: &f}
+	case idempotent:
+		return &mcp.ToolAnnotations{Title: title, DestructiveHint: &f, IdempotentHint: true, OpenWorldHint: &f}
+	case openWorldMutating:
+		return &mcp.ToolAnnotations{Title: title, DestructiveHint: &f, OpenWorldHint: &t}
 	case destructive:
 		return &mcp.ToolAnnotations{Title: title, DestructiveHint: &t, OpenWorldHint: &f}
+	case openWorldDestructive:
+		return &mcp.ToolAnnotations{Title: title, DestructiveHint: &t, OpenWorldHint: &t}
 	default:
 		return &mcp.ToolAnnotations{Title: title, DestructiveHint: &f, OpenWorldHint: &f}
 	}
+}
+
+func requireSite(site string) error {
+	if strings.TrimSpace(site) == "" {
+		return errs.New(errs.InvalidInput, "site is required").WithHint("call site_list to see available sites")
+	}
+	return nil
 }
 
 // tool registers a typed tool whose errors become structured tool-error results.
@@ -72,14 +89,6 @@ func tool[In, Out any](s *mcp.Server, name, title, desc string, h hints, fn func
 }
 
 func errorResult(err error) *mcp.CallToolResult {
-	b, mErr := json.Marshal(errs.As(err))
-	if mErr != nil {
-		b = []byte(`{"code":"internal","message":` + jsonString(err.Error()) + `}`)
-	}
+	b, _ := json.Marshal(errs.As(err))
 	return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: string(b)}}}
-}
-
-func jsonString(s string) string {
-	b, _ := json.Marshal(s)
-	return string(b)
 }

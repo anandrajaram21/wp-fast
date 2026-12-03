@@ -5,12 +5,14 @@ import (
 	"io"
 	"os"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/spf13/cobra"
 
 	"github.com/anandrajaram21/wp-fast/internal/db"
 	"github.com/anandrajaram21/wp-fast/internal/errs"
 	"github.com/anandrajaram21/wp-fast/internal/output"
+	"github.com/anandrajaram21/wp-fast/internal/privileged"
 )
 
 func dbCmd(e *env) *cobra.Command {
@@ -20,6 +22,14 @@ func dbCmd(e *env) *cobra.Command {
 	}
 	cmd.AddCommand(dbQueryCmd(e), dbTablesCmd(e), dbSchemaCmd(e), dbExportCmd(e), dbImportCmd(e), dbSearchReplaceCmd(e), dbShellCmd(e), dbInfoCmd(e))
 	return cmd
+}
+
+func truncateRunes(s string, max int) string {
+	if utf8.RuneCountInString(s) <= max {
+		return s
+	}
+	r := []rune(s)
+	return string(r[:max-3]) + "..."
 }
 
 func renderRows(w io.Writer, r *db.Result) {
@@ -36,10 +46,7 @@ func renderRows(w io.Writer, r *db.Result) {
 				v = "NULL"
 			}
 			v = strings.ReplaceAll(v, "\n", "\\n")
-			if len(v) > 80 {
-				v = v[:77] + "..."
-			}
-			line[i] = v
+			line[i] = truncateRunes(v, 80)
 		}
 		rows = append(rows, line)
 	}
@@ -59,6 +66,9 @@ func dbQueryCmd(e *env) *cobra.Command {
   wpf db query --write "UPDATE wp_options SET option_value='Hi' WHERE option_name='blogname'"`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if limit < 0 {
+				return errs.New(errs.InvalidInput, "--limit must be >= 0 (0 = unlimited)")
+			}
 			a, err := e.app()
 			if err != nil {
 				return err
@@ -67,20 +77,20 @@ func dbQueryCmd(e *env) *cobra.Command {
 			if len(args) == 1 && args[0] != "-" {
 				sql = args[0]
 			} else {
+				if len(args) == 0 && privileged.IsTerminal(os.Stdin) {
+					return errs.New(errs.Usage, "no SQL given").WithHint("pass a SQL query argument or pipe via stdin")
+				}
 				b, err := io.ReadAll(os.Stdin)
 				if err != nil {
-					return err
+					return errs.Wrap(err, errs.Internal, "read stdin")
 				}
 				sql = string(b)
 			}
 			if strings.TrimSpace(sql) == "" {
-				return errs.New(errs.Usage, "no SQL given")
+				return errs.New(errs.Usage, "no SQL given").WithHint("pass a SQL query argument or pipe via stdin")
 			}
 			res, err := a.Query(cmd.Context(), e.site, sql, !write, limit)
 			if err != nil {
-				if !write && strings.Contains(err.Error(), "READ ONLY") {
-					return errs.As(err).WithHint("this statement writes; re-run with --write")
-				}
 				return err
 			}
 			return e.out.Result(res, func(w io.Writer) { renderRows(w, res) })
@@ -143,7 +153,11 @@ func dbExportCmd(e *env) *cobra.Command {
 			if len(args) == 1 {
 				file = args[0]
 			}
-			res, err := a.ExportDB(cmd.Context(), e.site, file, os.Stdout)
+			if file == "-" && e.json {
+				return errs.New(errs.Usage, "cannot export SQL to stdout ('-') with --json").
+					WithHint("omit --json to stream SQL, or pass an output file path")
+			}
+			res, err := a.ExportDB(cmd.Context(), e.site, file, e.out.Out)
 			if err != nil {
 				return err
 			}
@@ -212,7 +226,17 @@ func dbShellCmd(e *env) *cobra.Command {
 		Short:              "Open the mysql client connected to the site database",
 		DisableFlagParsing: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			args = splitSiteFlag(e, args)
+			args, err := splitSiteFlag(e, args)
+			if err != nil {
+				return err
+			}
+			if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
+				return cmd.Help()
+			}
+			if e.json {
+				return errs.New(errs.Usage, "db shell is interactive and cannot be used with --json").
+					WithHint("use `wpf db query --json` instead")
+			}
 			a, err := e.app()
 			if err != nil {
 				return err
@@ -245,13 +269,16 @@ func dbInfoCmd(e *env) *cobra.Command {
 			}
 			d := info.Database
 			return e.out.Result(d, func(w io.Writer) {
-				pairs := map[string]string{"engine": d.Engine + " " + d.Version, "host": d.Host, "port": fmt.Sprint(d.Port), "socket": d.Socket, "database": d.Name, "user": d.User, "password": d.Password, "url": d.URL}
-				keys := []string{"engine", "host", "port", "socket", "database", "user", "password", "url"}
-				kv := make([][2]string, 0, len(keys))
-				for _, k := range keys {
-					kv = append(kv, [2]string{k, pairs[k]})
-				}
-				output.KV(w, kv)
+				output.KV(w, [][2]string{
+					{"Engine", d.Engine + " " + d.Version},
+					{"Host", d.Host},
+					{"Port", fmt.Sprint(d.Port)},
+					{"Socket", d.Socket},
+					{"Database", d.Name},
+					{"User", d.User},
+					{"Password", d.Password},
+					{"URL", d.URL},
+				})
 			})
 		},
 	}

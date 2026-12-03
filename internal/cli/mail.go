@@ -3,25 +3,43 @@ package cli
 import (
 	"fmt"
 	"io"
+	"strings"
 
 	"github.com/spf13/cobra"
 
 	"github.com/anandrajaram21/wp-fast/internal/app"
+	"github.com/anandrajaram21/wp-fast/internal/errs"
 	"github.com/anandrajaram21/wp-fast/internal/output"
 )
 
-// mailSite picks the site filter: explicit site, else the site containing cwd, else all mail.
-func mailSite(e *env, a *app.App, args []string, all bool) string {
+// mailSite resolves the site filter for mail commands.
+// When requireTarget is true (mail clear), omitting --all outside a site directory is an error
+// rather than silently targeting every site.
+func mailSite(e *env, a *app.App, args []string, all, requireTarget bool) (string, error) {
+	explicit := e.siteArg(args)
+	if all && explicit != "" {
+		return "", errs.New(errs.Usage, "cannot combine --all with a site argument or --site").
+			WithHint("pass either a site name or --all, not both")
+	}
 	if all {
-		return ""
+		return "", nil
 	}
-	if q := e.siteArg(args); q != "" {
-		return q
+	if explicit != "" {
+		return explicit, nil
 	}
-	if s, err := a.Site(""); err == nil {
-		return s.ID
+	s, err := a.Site("")
+	if err == nil {
+		return s.ID, nil
 	}
-	return ""
+	// Only fall back when cwd is simply not inside a site; surface corrupt manifests.
+	if !errs.Is(err, errs.Usage) {
+		return "", err
+	}
+	if requireTarget {
+		return "", errs.New(errs.Usage, "no site given and current directory is not inside a site").
+			WithHint("pass a site name, cd into a site directory, or pass --all to clear mail from every site")
+	}
+	return "", nil
 }
 
 func mailCmd(e *env) *cobra.Command {
@@ -40,7 +58,11 @@ func mailCmd(e *env) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			msgs, err := a.MailList(cmd.Context(), mailSite(e, a, args, all), limit)
+			siteQuery, err := mailSite(e, a, args, all, false)
+			if err != nil {
+				return err
+			}
+			msgs, err := a.MailList(cmd.Context(), siteQuery, limit)
 			if err != nil {
 				return err
 			}
@@ -64,6 +86,7 @@ func mailCmd(e *env) *cobra.Command {
 	list.Flags().BoolVar(&all, "all", false, "show mail from every site")
 	list.Flags().IntVarP(&limit, "limit", "n", 25, "number of messages")
 
+	var readAll bool
 	read := &cobra.Command{
 		Use:   "read [id|latest]",
 		Short: "Show an email's headers and text body",
@@ -77,17 +100,35 @@ func mailCmd(e *env) *cobra.Command {
 			if len(args) == 1 {
 				id = args[0]
 			}
-			m, err := a.MailRead(cmd.Context(), e.site, id)
+			siteQuery := ""
+			if id == "latest" {
+				siteQuery, err = mailSite(e, a, nil, readAll, false)
+				if err != nil {
+					return err
+				}
+			}
+			m, err := a.MailRead(cmd.Context(), siteQuery, id)
 			if err != nil {
 				return err
 			}
 			return e.out.Result(m, func(w io.Writer) {
-				output.KV(w, [][2]string{{"From", m.From}, {"To", fmt.Sprint(m.To)}, {"Date", m.Date.Local().String()}, {"Subject", m.Subject}})
+				output.KV(w, [][2]string{
+					{"From", m.From},
+					{"To", strings.Join(m.To, ", ")},
+					{"Date", m.Date.Local().Format("2006-01-02 15:04:05 MST")},
+					{"Subject", m.Subject},
+				})
 				fmt.Fprintln(w)
-				fmt.Fprintln(w, m.Text)
+				if strings.TrimSpace(m.Text) != "" {
+					fmt.Fprintln(w, m.Text)
+				} else if m.HTML != "" {
+					fmt.Fprintln(w, "(HTML-only email; use --json to read the HTML body)")
+				}
 			})
 		},
 	}
+	read.Flags().BoolVar(&readAll, "all", false, "read latest across all sites")
+
 	var clearAll bool
 	clear := &cobra.Command{
 		Use:   "clear [site]",
@@ -98,7 +139,11 @@ func mailCmd(e *env) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if err := a.MailClear(cmd.Context(), mailSite(e, a, args, clearAll)); err != nil {
+			siteQuery, err := mailSite(e, a, args, clearAll, true)
+			if err != nil {
+				return err
+			}
+			if err := a.MailClear(cmd.Context(), siteQuery); err != nil {
 				return err
 			}
 			return e.out.Result(map[string]bool{"cleared": true}, func(w io.Writer) { fmt.Fprintln(w, "✓ cleared") })
