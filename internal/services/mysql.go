@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"os"
@@ -36,6 +37,9 @@ type cnfParams struct {
 	logError string
 	port     int // 0 disables TCP
 	include  string
+	// filesDir is an empty private directory used as secure_file_priv on MariaDB, which
+	// (unlike MySQL) does not accept NULL there and refuses to start.
+	filesDir string
 }
 
 // myCnf renders a low-footprint server config tuned for local development.
@@ -64,9 +68,14 @@ func myCnf(p cnfParams) string {
 	w("max_allowed_packet = 256M")
 	w("character-set-server = utf8mb4")
 	w("local_infile = OFF")
-	// Disable server-side file I/O (LOAD_FILE / SELECT INTO OUTFILE) so even the
-	// root local-dev user cannot read or overwrite site runtime files (e.g. login tokens).
-	w("secure_file_priv = NULL")
+	// Disable server-side file I/O (LOAD_FILE / SELECT INTO OUTFILE) so the root local-dev
+	// user cannot read site runtime files (e.g. login tokens) or plant files. MySQL accepts
+	// NULL; MariaDB fails to start with it, so confine it to an empty private directory.
+	if p.db.Engine == site.EngineMariaDB {
+		w("secure_file_priv = %s", p.filesDir)
+	} else {
+		w("secure_file_priv = NULL")
+	}
 	if p.db.Engine == site.EngineMariaDB {
 		w("innodb_log_file_size = 16M")
 	} else {
@@ -96,12 +105,15 @@ func WriteMySQLConfig(l Layout, o DBOptions) error {
 	if fsutil.Exists(l.MySQLOverrides()) {
 		include = l.MySQLOverrides()
 	}
-	for _, p := range []string{o.DB.BaseDir, l.Site.DataDir(), l.MySQLSocket(), l.MySQLPID(), l.MySQLLog(), include} {
+	if err := os.MkdirAll(l.MySQLFiles(), 0o700); err != nil {
+		return err
+	}
+	for _, p := range []string{o.DB.BaseDir, l.Site.DataDir(), l.MySQLSocket(), l.MySQLPID(), l.MySQLLog(), l.MySQLFiles(), include} {
 		if strings.ContainsAny(p, "\r\n") {
 			return errs.New(errs.InvalidInput, "path contains newline: %q", p)
 		}
 	}
-	cnf := myCnf(cnfParams{db: o.DB, datadir: l.Site.DataDir(), socket: l.MySQLSocket(), pidFile: l.MySQLPID(), logError: l.MySQLLog(), port: o.Port, include: include})
+	cnf := myCnf(cnfParams{db: o.DB, datadir: l.Site.DataDir(), socket: l.MySQLSocket(), pidFile: l.MySQLPID(), logError: l.MySQLLog(), port: o.Port, include: include, filesDir: l.MySQLFiles()})
 	return fsutil.WriteFileAtomic(l.MySQLConf(), []byte(cnf), 0o644)
 }
 
@@ -208,6 +220,10 @@ func ensureTemplate(ctx context.Context, p paths.Paths, d *runtime.Database, log
 		socket:   filepath.Join(sockDir, "s.sock"),
 		pidFile:  filepath.Join(sockDir, "pid"),
 		logError: filepath.Join(work, "error.log"),
+		filesDir: filepath.Join(sockDir, "files"),
+	}
+	if err := os.Mkdir(params.filesDir, 0o700); err != nil {
+		return "", err
 	}
 	cnfPath := filepath.Join(work, "my.cnf")
 	if err := os.WriteFile(cnfPath, []byte(myCnf(params)), 0o644); err != nil {
@@ -231,23 +247,26 @@ func ensureTemplate(ctx context.Context, p paths.Paths, d *runtime.Database, log
 	if err := server.Start(); err != nil {
 		return "", err
 	}
-	waitErr := make(chan error, 1)
+	// exitErr is written before done is closed and only read after, so stop and waitFor
+	// can both observe the exit without competing for a channel receive.
+	var exitErr error
 	done := make(chan struct{})
-	go func() { waitErr <- server.Wait(); close(done) }()
+	go func() { exitErr = server.Wait(); close(done) }()
 	stop := func() error {
 		_ = server.Process.Signal(syscall.SIGTERM)
 		select {
 		case <-done:
-			return <-waitErr
+			return exitErr
 		case <-time.After(30 * time.Second):
 			_ = syscall.Kill(-server.Process.Pid, syscall.SIGKILL)
 			<-done
-			return fmt.Errorf("%s did not shut down cleanly within 30s (%w)", d.Engine, <-waitErr)
+			return fmt.Errorf("%s did not shut down cleanly within 30s (%w)", d.Engine, exitErr)
 		}
 	}
 
 	rootNoPass := db.Conn{Socket: params.socket, User: "root"}
-	if err := waitFor(ctx, 60*time.Second, waitErr, func(c context.Context) error { return db.Ping(c, rootNoPass) }); err != nil {
+	exited := func() error { return exitErr }
+	if err := waitFor(ctx, 60*time.Second, done, exited, func(c context.Context) error { return db.Ping(c, rootNoPass) }); err != nil {
 		_ = stop()
 		return "", errs.Wrap(err, errs.ProcessFailed, "start %s for initialization", d.Engine).WithHint("log tail:\n%s", supervisor.Tail(params.logError, 15))
 	}
@@ -278,7 +297,9 @@ func ensureTemplate(ctx context.Context, p paths.Paths, d *runtime.Database, log
 	return final, nil
 }
 
-func waitFor(ctx context.Context, timeout time.Duration, exited <-chan error, check func(context.Context) error) error {
+// waitFor polls check until it succeeds, the server process exits (done is closed; exitErr
+// reports why), or timeout elapses.
+func waitFor(ctx context.Context, timeout time.Duration, done <-chan struct{}, exitErr func() error, check func(context.Context) error) error {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	for {
@@ -289,8 +310,11 @@ func waitFor(ctx context.Context, timeout time.Duration, exited <-chan error, ch
 			return nil
 		}
 		select {
-		case e := <-exited:
-			return fmt.Errorf("server exited: %w", e)
+		case <-done:
+			if e := exitErr(); e != nil {
+				return fmt.Errorf("server exited: %w", e)
+			}
+			return errors.New("server exited during startup")
 		case <-ctx.Done():
 			return fmt.Errorf("timed out: %w", err)
 		case <-time.After(100 * time.Millisecond):

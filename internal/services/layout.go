@@ -33,6 +33,7 @@ func (l Layout) LoginDir() string    { return l.run("login") }
 func (l Layout) MySQLConf() string   { return l.run("my.cnf") }
 func (l Layout) MySQLSocket() string { return l.run("mysqld.sock") }
 func (l Layout) MySQLPID() string    { return l.run("mysqld.pid") }
+func (l Layout) MySQLFiles() string  { return l.run("mysql-files") }
 func (l Layout) BinDir() string      { return l.run("bin") }
 
 func (l Layout) logs(elem ...string) string {
