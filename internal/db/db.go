@@ -135,6 +135,9 @@ func Query(ctx context.Context, c Conn, query string, readOnly bool, limit int) 
 // must be a read (SELECT/SHOW/...), multi-statement queries are disabled at the protocol
 // level, and the session is READ ONLY so even an implicit commit cannot enable writes.
 func queryReadOnly(ctx context.Context, c Conn, query string, limit int) (*Result, error) {
+	if hasExecutableComment(query) {
+		return nil, errs.New(errs.InvalidInput, "executable comments (/*! ... */ and /*M! ... */) are not allowed in read-only mode").WithHint("remove the comment, or use --write (CLI) or db_execute (MCP) if the statement is meant to change the server")
+	}
 	if !returnsRows(query) {
 		return nil, errs.New(errs.InvalidInput, "only read statements (SELECT, SHOW, DESCRIBE, EXPLAIN, WITH) are allowed in read-only mode").WithHint("use --write (CLI) or db_execute (MCP) to modify data")
 	}
@@ -161,6 +164,21 @@ func queryReadOnly(ctx context.Context, c Conn, query string, limit int) (*Resul
 		return nil, errs.Wrap(err, errs.InvalidInput, "query failed")
 	}
 	return collect(rows, limit)
+}
+
+// hasExecutableComment reports whether q contains a MySQL "/*!" or MariaDB "/*M!" comment.
+// The server runs their contents, so the leading-keyword check in returnsRows cannot see
+// what they do (e.g. "/*!SET @@GLOBAL.general_log_file = */ (SELECT ...)" changes server
+// settings, which a READ ONLY transaction does not prevent). Matches inside string
+// literals are rejected too; that false positive is the safe direction.
+func hasExecutableComment(q string) bool {
+	for i := strings.Index(q, "/*"); i >= 0; i = strings.Index(q, "/*") {
+		q = q[i+2:]
+		if strings.HasPrefix(q, "!") || strings.HasPrefix(q, "M!") || strings.HasPrefix(q, "m!") {
+			return true
+		}
+	}
+	return false
 }
 
 func returnsRows(q string) bool {
