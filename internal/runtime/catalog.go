@@ -46,6 +46,9 @@ var (
 		"11.4":  "11.4.10",
 		"11.8":  "11.8.6",
 	}
+)
+
+const (
 	mailpitVersion = "1.34.1"
 	wpcliVersion   = "3.0.1"
 )
@@ -107,19 +110,22 @@ type platform struct {
 
 func host() platform { return platform{os: goruntime.GOOS, arch: goruntime.GOARCH} }
 
-func (p platform) unameArch() string {
-	if p.arch == "arm64" {
-		return "aarch64"
+func (p platform) unameArch() (string, error) {
+	switch p.arch {
+	case "arm64":
+		return "aarch64", nil
+	case "amd64":
+		return "x86_64", nil
+	default:
+		return "", unsupported(p)
 	}
-	return "x86_64"
 }
 
 // source describes where to fetch a component and how to lay it out.
 type source struct {
 	url   string
-	strip int // leading path components to strip when extracting
-	// rename maps an extracted file (after strip) to its install path.
-	dest string // optional subdirectory inside the install dir
+	strip int    // leading path components to strip when extracting
+	dest  string // optional subdirectory inside the install dir
 }
 
 func phpSources(p platform, version string) ([]source, error) {
@@ -127,22 +133,37 @@ func phpSources(p platform, version string) ([]source, error) {
 	if osName == "" {
 		return nil, unsupported(p)
 	}
+	arch, err := p.unameArch()
+	if err != nil {
+		return nil, err
+	}
 	base := "https://dl.static-php.dev/static-php-cli/bulk/php-" + version
 	return []source{
-		{url: fmt.Sprintf("%s-cli-%s-%s.tar.gz", base, osName, p.unameArch()), dest: "bin"},
-		{url: fmt.Sprintf("%s-fpm-%s-%s.tar.gz", base, osName, p.unameArch()), dest: "bin"},
+		{url: fmt.Sprintf("%s-cli-%s-%s.tar.gz", base, osName, arch), dest: "bin"},
+		{url: fmt.Sprintf("%s-fpm-%s-%s.tar.gz", base, osName, arch), dest: "bin"},
 	}, nil
 }
 
 func mysqlSource(p platform, version string) (source, error) {
-	series := version[:strings.LastIndex(version, ".")]
+	dot := strings.LastIndex(version, ".")
+	if dot <= 0 {
+		return source{}, errs.New(errs.InvalidInput, "invalid mysql version %q", version)
+	}
+	series := version[:dot]
 	var name string
 	switch p.os {
 	case "darwin":
 		arch := map[string]string{"arm64": "arm64", "amd64": "x86_64"}[p.arch]
+		if arch == "" {
+			return source{}, unsupported(p)
+		}
 		name = fmt.Sprintf("mysql-%s-macos15-%s.tar.gz", version, arch)
 	case "linux":
-		name = fmt.Sprintf("mysql-%s-linux-glibc2.28-%s.tar.xz", version, p.unameArch())
+		arch, err := p.unameArch()
+		if err != nil {
+			return source{}, err
+		}
+		name = fmt.Sprintf("mysql-%s-linux-glibc2.28-%s.tar.xz", version, arch)
 	default:
 		return source{}, unsupported(p)
 	}

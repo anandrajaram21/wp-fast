@@ -51,12 +51,14 @@ add_action(
 		if ( ! $dir || ! preg_match( '/^[a-f0-9]{64}$/', $token ) ) {
 			return;
 		}
-		$file = $dir . '/login/' . hash( 'sha256', $token ) . '.json';
-		if ( ! is_file( $file ) ) {
+		$file    = $dir . '/login/' . hash( 'sha256', $token ) . '.json';
+		$claimed = $file . '.claimed.' . bin2hex( random_bytes( 8 ) );
+		// Atomically claim the token so concurrent requests cannot redeem it twice.
+		if ( ! @rename( $file, $claimed ) ) { // phpcs:ignore WordPress.PHP.NoSilencedErrors
 			wp_die( 'This login link is invalid or has already been used. Run `wpf login` for a new one.', 'Login link invalid', array( 'response' => 403 ) );
 		}
-		$data = json_decode( (string) file_get_contents( $file ), true );
-		@unlink( $file ); // phpcs:ignore WordPress.PHP.NoSilencedErrors
+		$data = json_decode( (string) file_get_contents( $claimed ), true );
+		@unlink( $claimed ); // phpcs:ignore WordPress.PHP.NoSilencedErrors
 		if ( ! is_array( $data ) || (int) ( $data['expires'] ?? 0 ) < time() ) {
 			wp_die( 'This login link has expired. Run `wpf login` for a new one.', 'Login link expired', array( 'response' => 403 ) );
 		}

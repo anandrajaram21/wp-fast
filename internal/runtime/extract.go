@@ -13,15 +13,27 @@ import (
 	"github.com/ulikunitz/xz"
 )
 
+const (
+	maxExtractFiles      = 100_000
+	maxExtractFileBytes  = 2 << 30 // 2 GiB per file
+	maxExtractTotalBytes = 4 << 30 // 4 GiB total (MySQL tarballs unpack to ~1.5 GiB)
+)
+
 // extract unpacks a .tar.gz, .tar.xz or .zip archive into dest, stripping leading
 // path components. Entries escaping dest (absolute paths, "..", unsafe symlinks) are rejected.
 func extract(archive, dest string, strip int) error {
 	if err := os.MkdirAll(dest, 0o755); err != nil {
 		return err
 	}
+	root, err := os.OpenRoot(dest)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+
 	switch {
 	case strings.HasSuffix(archive, ".zip"):
-		return extractZip(archive, dest, strip)
+		return extractZip(archive, root, dest, strip)
 	case strings.HasSuffix(archive, ".tar.gz"), strings.HasSuffix(archive, ".tgz"):
 		f, err := os.Open(archive)
 		if err != nil {
@@ -32,7 +44,16 @@ func extract(archive, dest string, strip int) error {
 		if err != nil {
 			return fmt.Errorf("%s: %w", archive, err)
 		}
-		return extractTar(gz, dest, strip)
+		if err := extractTar(gz, root, dest, strip); err != nil {
+			_ = gz.Close()
+			return err
+		}
+		// Verify gzip CRC32/ISIZE trailer.
+		if _, err := io.Copy(io.Discard, gz); err != nil {
+			_ = gz.Close()
+			return fmt.Errorf("%s: %w", archive, err)
+		}
+		return gz.Close()
 	case strings.HasSuffix(archive, ".tar.xz"):
 		f, err := os.Open(archive)
 		if err != nil {
@@ -43,15 +64,23 @@ func extract(archive, dest string, strip int) error {
 		if err != nil {
 			return fmt.Errorf("%s: %w", archive, err)
 		}
-		return extractTar(xr, dest, strip)
+		return extractTar(xr, root, dest, strip)
 	}
 	return fmt.Errorf("unsupported archive format: %s", archive)
 }
 
-// target computes the safe destination for an archive entry, or "" to skip it.
-func target(dest, name string, strip int) (string, error) {
-	name = filepath.ToSlash(name)
-	parts := strings.Split(strings.Trim(name, "/"), "/")
+// targetRel computes the clean relative destination inside root for an archive entry,
+// or "" to skip stripped top-level entries.
+func targetRel(name string, strip int) (string, error) {
+	slash := filepath.ToSlash(name)
+	if strings.HasPrefix(slash, "/") {
+		return "", fmt.Errorf("archive entry %q is absolute", name)
+	}
+	trimmed := strings.TrimRight(slash, "/")
+	if trimmed == "" {
+		return "", nil
+	}
+	parts := strings.Split(trimmed, "/")
 	if len(parts) <= strip {
 		return "", nil
 	}
@@ -59,14 +88,16 @@ func target(dest, name string, strip int) (string, error) {
 	if rel == "." {
 		return "", nil
 	}
-	if filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+	if !filepath.IsLocal(rel) {
 		return "", fmt.Errorf("archive entry %q escapes destination", name)
 	}
-	return filepath.Join(dest, rel), nil
+	return rel, nil
 }
 
-func extractTar(r io.Reader, dest string, strip int) error {
+func extractTar(r io.Reader, root *os.Root, dest string, strip int) error {
 	tr := tar.NewReader(r)
+	var files int
+	var totalBytes int64
 	for {
 		h, err := tr.Next()
 		if err == io.EOF {
@@ -75,55 +106,71 @@ func extractTar(r io.Reader, dest string, strip int) error {
 		if err != nil {
 			return err
 		}
-		p, err := target(dest, h.Name, strip)
+		files++
+		if files > maxExtractFiles {
+			return fmt.Errorf("archive exceeds maximum entry count (%d)", maxExtractFiles)
+		}
+		rel, err := targetRel(h.Name, strip)
 		if err != nil {
 			return err
 		}
-		if p == "" {
+		if rel == "" {
 			continue
 		}
-		if err := noSymlinkParents(dest, p); err != nil {
+		if err := noSymlinkParents(root, rel); err != nil {
 			return err
 		}
 		switch h.Typeflag {
 		case tar.TypeDir:
-			if err := os.MkdirAll(p, 0o755); err != nil {
+			if err := root.MkdirAll(rel, 0o755); err != nil {
 				return err
 			}
 		case tar.TypeReg:
-			if err := writeFile(p, tr, os.FileMode(h.Mode)&0o777); err != nil {
+			n, err := writeFileInRoot(root, rel, tr, os.FileMode(h.Mode)&0o777, maxExtractTotalBytes-totalBytes)
+			if err != nil {
 				return err
 			}
+			totalBytes += n
 		case tar.TypeSymlink:
 			if filepath.IsAbs(h.Linkname) {
 				return fmt.Errorf("archive symlink %q is absolute", h.Name)
 			}
+			p := filepath.Join(dest, rel)
 			resolved := filepath.Join(filepath.Dir(p), h.Linkname)
-			if rel, err := filepath.Rel(dest, resolved); err != nil || strings.HasPrefix(rel, "..") {
+			relTarget, err := filepath.Rel(dest, resolved)
+			if err != nil || !filepath.IsLocal(relTarget) {
 				return fmt.Errorf("archive symlink %q escapes destination", h.Name)
 			}
-			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			// Also ensure symlink target doesn't resolve through an earlier symlink outside dest.
+			if dir := filepath.Dir(rel); dir != "." {
+				if err := root.MkdirAll(dir, 0o755); err != nil {
+					return err
+				}
+			}
+			_ = root.Remove(rel)
+			if err := root.Symlink(h.Linkname, rel); err != nil {
 				return err
 			}
-			_ = os.Remove(p)
-			if err := os.Symlink(h.Linkname, p); err != nil {
-				return err
-			}
+		case tar.TypeLink:
+			return fmt.Errorf("archive hardlink %q is not supported", h.Name)
 		}
 	}
 }
 
-// noSymlinkParents rejects writing p if any directory between dest and p is a symlink, so a
-// chain of individually "safe" symlinks can never redirect later entries outside dest.
-func noSymlinkParents(dest, p string) error {
-	rel, err := filepath.Rel(dest, filepath.Dir(p))
-	if err != nil || rel == "." {
-		return err
+// noSymlinkParents rejects writing rel if any parent directory inside root is a symlink.
+func noSymlinkParents(root *os.Root, rel string) error {
+	dir := filepath.Dir(rel)
+	if dir == "." {
+		return nil
 	}
-	cur := dest
-	for _, part := range strings.Split(rel, string(filepath.Separator)) {
-		cur = filepath.Join(cur, part)
-		fi, err := os.Lstat(cur)
+	cur := ""
+	for _, part := range strings.Split(dir, string(filepath.Separator)) {
+		if cur == "" {
+			cur = part
+		} else {
+			cur = filepath.Join(cur, part)
+		}
+		fi, err := root.Lstat(cur)
 		if os.IsNotExist(err) {
 			return nil
 		}
@@ -131,28 +178,35 @@ func noSymlinkParents(dest, p string) error {
 			return err
 		}
 		if fi.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("archive entry %q would be written through a symlink", p)
+			return fmt.Errorf("archive entry %q would be written through a symlink", rel)
 		}
 	}
 	return nil
 }
 
-func extractZip(archive, dest string, strip int) error {
+func extractZip(archive string, root *os.Root, _ string, strip int) error {
 	zr, err := zip.OpenReader(archive)
 	if err != nil {
 		return err
 	}
 	defer zr.Close()
+	if len(zr.File) > maxExtractFiles {
+		return fmt.Errorf("archive exceeds maximum entry count (%d)", maxExtractFiles)
+	}
+	var totalBytes int64
 	for _, f := range zr.File {
-		p, err := target(dest, f.Name, strip)
+		rel, err := targetRel(f.Name, strip)
 		if err != nil {
 			return err
 		}
-		if p == "" {
+		if rel == "" {
 			continue
 		}
+		if err := noSymlinkParents(root, rel); err != nil {
+			return err
+		}
 		if f.FileInfo().IsDir() {
-			if err := os.MkdirAll(p, 0o755); err != nil {
+			if err := root.MkdirAll(rel, 0o755); err != nil {
 				return err
 			}
 			continue
@@ -168,29 +222,44 @@ func extractZip(archive, dest string, strip int) error {
 		if mode == 0 {
 			mode = 0o644
 		}
-		err = writeFile(p, rc, mode)
+		n, err := writeFileInRoot(root, rel, rc, mode, maxExtractTotalBytes-totalBytes)
 		rc.Close()
 		if err != nil {
 			return err
 		}
+		totalBytes += n
 	}
 	return nil
 }
 
-func writeFile(p string, r io.Reader, mode os.FileMode) error {
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		return err
+func writeFileInRoot(root *os.Root, rel string, r io.Reader, mode os.FileMode, remaining int64) (int64, error) {
+	if dir := filepath.Dir(rel); dir != "." {
+		if err := root.MkdirAll(dir, 0o755); err != nil {
+			return 0, err
+		}
 	}
 	if mode&0o200 == 0 {
 		mode |= 0o200 // keep files owner-writable so installs can be removed
 	}
-	f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	// Remove any existing symlink or file at rel before creating so a symlink is never followed.
+	_ = root.Remove(rel)
+	f, err := root.OpenFile(rel, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	if _, err := io.Copy(f, r); err != nil {
+	limit := min(remaining, maxExtractFileBytes)
+	if limit < 0 {
 		f.Close()
-		return err
+		return 0, fmt.Errorf("archive exceeds maximum extracted size")
 	}
-	return f.Close()
+	n, err := io.Copy(f, io.LimitReader(r, limit+1))
+	if err != nil {
+		f.Close()
+		return n, err
+	}
+	if n > limit {
+		f.Close()
+		return n, fmt.Errorf("archive entry %q exceeds size limit", rel)
+	}
+	return n, f.Close()
 }

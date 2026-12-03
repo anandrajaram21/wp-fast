@@ -48,6 +48,8 @@ func open(c Conn, multi bool) (*sql.DB, error) {
 	cfg.Addr = c.Socket
 	cfg.DBName = c.Database
 	cfg.Timeout = 5 * time.Second
+	cfg.ReadTimeout = 5 * time.Minute
+	cfg.WriteTimeout = 5 * time.Minute
 	cfg.MultiStatements = multi
 	cfg.InterpolateParams = true
 	connector, err := mysql.NewConnector(cfg)
@@ -162,13 +164,49 @@ func queryReadOnly(ctx context.Context, c Conn, query string, limit int) (*Resul
 }
 
 func returnsRows(q string) bool {
-	q = strings.TrimLeft(strings.ToUpper(strings.TrimSpace(q)), "(")
-	for _, p := range []string{"SELECT", "SHOW", "DESCRIBE", "DESC ", "EXPLAIN", "WITH", "VALUES", "TABLE "} {
-		if strings.HasPrefix(q, p) {
-			return true
+	q = stripLeadingSQLComments(q)
+	q = strings.TrimLeft(q, "(\t\r\n ")
+	if q == "" {
+		return false
+	}
+	end := 0
+	for end < len(q) && ((q[end] >= 'a' && q[end] <= 'z') || (q[end] >= 'A' && q[end] <= 'Z') || q[end] == '_') {
+		end++
+	}
+	switch strings.ToUpper(q[:end]) {
+	case "SELECT", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "WITH", "VALUES", "TABLE":
+		return true
+	default:
+		return false
+	}
+}
+
+func stripLeadingSQLComments(s string) string {
+	for {
+		s = strings.TrimSpace(s)
+		switch {
+		case strings.HasPrefix(s, "--"):
+			if i := strings.IndexByte(s, '\n'); i >= 0 {
+				s = s[i+1:]
+			} else {
+				return ""
+			}
+		case strings.HasPrefix(s, "#"):
+			if i := strings.IndexByte(s, '\n'); i >= 0 {
+				s = s[i+1:]
+			} else {
+				return ""
+			}
+		case strings.HasPrefix(s, "/*"):
+			if i := strings.Index(s[2:], "*/"); i >= 0 {
+				s = s[2+i+2:]
+			} else {
+				return ""
+			}
+		default:
+			return s
 		}
 	}
-	return false
 }
 
 func collect(rows *sql.Rows, limit int) (*Result, error) {
@@ -197,6 +235,15 @@ func collect(rows *sql.Rows, limit int) (*Result, error) {
 		}
 		out.Rows = append(out.Rows, row)
 		out.RowCount++
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// Drain any subsequent result sets (for multi-statement write queries) so server
+	// errors in trailing statements are never silently swallowed.
+	for rows.NextResultSet() {
+		for rows.Next() {
+		}
 	}
 	return out, rows.Err()
 }

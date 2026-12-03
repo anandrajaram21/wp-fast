@@ -56,7 +56,7 @@ func tarGz(t *testing.T, entries []tar.Header, bodies map[string]string) string 
 		h := h
 		body := bodies[h.Name]
 		h.Size = int64(len(body))
-		if h.Typeflag == tar.TypeSymlink || h.Typeflag == tar.TypeDir {
+		if h.Typeflag == tar.TypeSymlink || h.Typeflag == tar.TypeLink || h.Typeflag == tar.TypeDir {
 			h.Size = 0
 		}
 		if err := tw.WriteHeader(&h); err != nil {
@@ -98,8 +98,10 @@ func TestExtractStripAndSymlink(t *testing.T) {
 func TestExtractRejectsEscapes(t *testing.T) {
 	for _, h := range []tar.Header{
 		{Name: "../evil", Typeflag: tar.TypeReg, Mode: 0o644},
+		{Name: "/etc/passwd", Typeflag: tar.TypeReg, Mode: 0o644},
 		{Name: "x/link", Typeflag: tar.TypeSymlink, Linkname: "../../etc/passwd"},
 		{Name: "x/abs", Typeflag: tar.TypeSymlink, Linkname: "/etc/passwd"},
+		{Name: "x/hard", Typeflag: tar.TypeLink, Linkname: "a"},
 	} {
 		archive := tarGz(t, []tar.Header{h}, map[string]string{h.Name: "x"})
 		if err := extract(archive, t.TempDir(), 0); err == nil {

@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -33,7 +34,22 @@ func NewManager(p paths.Paths, logf output.Logf) *Manager {
 	if logf == nil {
 		logf = output.Discard
 	}
-	return &Manager{paths: p, http: &http.Client{Timeout: 30 * time.Minute}, logf: logf}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.ResponseHeaderTimeout = 30 * time.Second
+	hc := &http.Client{
+		Timeout:   30 * time.Minute,
+		Transport: tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			if req.URL.Scheme != "https" {
+				return fmt.Errorf("refusing non-HTTPS redirect to %s", req.URL)
+			}
+			return nil
+		},
+	}
+	return &Manager{paths: p, http: hc, logf: logf}
 }
 
 // PHP is an installed PHP runtime.
@@ -217,7 +233,7 @@ func (m *Manager) List() ([]Installed, error) {
 	var out []Installed
 	for _, k := range []Kind{KindPHP, KindMySQL, KindMariaDB, KindMailpit, KindWPCLI} {
 		entries, err := os.ReadDir(filepath.Join(m.paths.Runtimes(), string(k)))
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
 		if err != nil {
@@ -238,12 +254,17 @@ func (m *Manager) List() ([]Installed, error) {
 	return out, nil
 }
 
-// Remove deletes an installed runtime.
-func (m *Manager) Remove(k Kind, version string) error {
+// Remove deletes an installed runtime under the per-version lock.
+func (m *Manager) Remove(ctx context.Context, k Kind, version string) error {
 	full, err := resolveVersion(k, version)
 	if err != nil {
 		return err
 	}
+	lock, err := fsutil.AcquireLock(ctx, filepath.Join(m.paths.Locks(), fmt.Sprintf("runtime-%s-%s.lock", k, full)))
+	if err != nil {
+		return err
+	}
+	defer lock.Release()
 	dir := m.dir(k, full)
 	if !fsutil.Exists(dir) {
 		return errs.New(errs.NotFound, "%s %s is not installed", k, full)

@@ -3,6 +3,7 @@ package services
 import (
 	"context"
 	"fmt"
+	"hash/fnv"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -35,7 +36,6 @@ type cnfParams struct {
 	logError string
 	port     int // 0 disables TCP
 	include  string
-	filesDir string // the only directory LOAD DATA / SELECT INTO OUTFILE may touch
 }
 
 // myCnf renders a low-footprint server config tuned for local development.
@@ -64,9 +64,9 @@ func myCnf(p cnfParams) string {
 	w("max_allowed_packet = 256M")
 	w("character-set-server = utf8mb4")
 	w("local_infile = OFF")
-	if p.filesDir != "" {
-		w("secure_file_priv = %s", p.filesDir)
-	}
+	// Disable server-side file I/O (LOAD_FILE / SELECT INTO OUTFILE) so even the
+	// root local-dev user cannot read or overwrite site runtime files (e.g. login tokens).
+	w("secure_file_priv = NULL")
 	if p.db.Engine == site.EngineMariaDB {
 		w("innodb_log_file_size = 16M")
 	} else {
@@ -96,7 +96,12 @@ func WriteMySQLConfig(l Layout, o DBOptions) error {
 	if fsutil.Exists(l.MySQLOverrides()) {
 		include = l.MySQLOverrides()
 	}
-	cnf := myCnf(cnfParams{db: o.DB, datadir: l.Site.DataDir(), socket: l.MySQLSocket(), pidFile: l.MySQLPID(), logError: l.MySQLLog(), port: o.Port, include: include, filesDir: l.Run})
+	for _, p := range []string{o.DB.BaseDir, l.Site.DataDir(), l.MySQLSocket(), l.MySQLPID(), l.MySQLLog(), include} {
+		if strings.ContainsAny(p, "\r\n") {
+			return errs.New(errs.InvalidInput, "path contains newline: %q", p)
+		}
+	}
+	cnf := myCnf(cnfParams{db: o.DB, datadir: l.Site.DataDir(), socket: l.MySQLSocket(), pidFile: l.MySQLPID(), logError: l.MySQLLog(), port: o.Port, include: include})
 	return fsutil.WriteFileAtomic(l.MySQLConf(), []byte(cnf), 0o644)
 }
 
@@ -130,14 +135,26 @@ func EnsureDataDir(ctx context.Context, p paths.Paths, l Layout, o DBOptions, lo
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(l.Site.DataDir()), 0o755); err != nil {
+	parent := filepath.Dir(l.Site.DataDir())
+	if err := os.MkdirAll(parent, 0o755); err != nil {
 		return err
 	}
-	_ = os.Remove(l.Site.DataDir()) // allow an empty placeholder dir
-	if err := fsutil.CopyTree(tmpl, l.Site.DataDir()); err != nil {
+	// Copy into a sibling staging dir and rename into place so an interrupted copy never
+	// leaves a half-populated datadir that passes the `mysql/` existence check on retry.
+	staging, err := os.MkdirTemp(parent, ".db-init-*")
+	if err != nil {
+		return fmt.Errorf("create database staging dir: %w", err)
+	}
+	defer os.RemoveAll(staging) //nolint:errcheck
+	dst := filepath.Join(staging, "db")
+	if err := fsutil.CopyTree(tmpl, dst); err != nil {
 		return fmt.Errorf("create database files: %w", err)
 	}
-	_ = os.Remove(filepath.Join(l.Site.DataDir(), "auto.cnf")) // regenerate server UUID per site
+	_ = os.Remove(filepath.Join(dst, "auto.cnf")) // regenerate server UUID per site
+	_ = os.Remove(l.Site.DataDir())               // allow an empty placeholder dir
+	if err := os.Rename(dst, l.Site.DataDir()); err != nil {
+		return fmt.Errorf("install database files: %w", err)
+	}
 	return nil
 }
 
@@ -166,19 +183,31 @@ func ensureTemplate(ctx context.Context, p paths.Paths, d *runtime.Database, log
 	}
 	logf("initializing %s %s database template (one-time)", d.Engine, d.Version)
 
-	work, err := os.MkdirTemp(p.Run(), "tmpl-")
+	if err := os.MkdirAll(p.Templates(), 0o755); err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(p.Run(), 0o700); err != nil {
+		return "", err
+	}
+	// Keep datadir under Templates() (same filesystem as final, avoiding EXDEV on rename)
+	// and keep the unix socket under Run() (short path for macOS 104-byte socket limit).
+	work, err := os.MkdirTemp(p.Templates(), ".tmpl-*")
 	if err != nil {
 		return "", err
 	}
 	defer os.RemoveAll(work) //nolint:errcheck
+	sockDir, err := os.MkdirTemp(p.Run(), "t-")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(sockDir) //nolint:errcheck
 	datadir := filepath.Join(work, "data")
 	params := cnfParams{
 		db:       d,
 		datadir:  datadir,
-		socket:   filepath.Join(work, "s.sock"),
-		pidFile:  filepath.Join(work, "pid"),
+		socket:   filepath.Join(sockDir, "s.sock"),
+		pidFile:  filepath.Join(sockDir, "pid"),
 		logError: filepath.Join(work, "error.log"),
-		filesDir: work,
 	}
 	cnfPath := filepath.Join(work, "my.cnf")
 	if err := os.WriteFile(cnfPath, []byte(myCnf(params)), 0o644); err != nil {
@@ -205,19 +234,21 @@ func ensureTemplate(ctx context.Context, p paths.Paths, d *runtime.Database, log
 	waitErr := make(chan error, 1)
 	done := make(chan struct{})
 	go func() { waitErr <- server.Wait(); close(done) }()
-	stop := func() {
+	stop := func() error {
 		_ = server.Process.Signal(syscall.SIGTERM)
 		select {
 		case <-done:
+			return <-waitErr
 		case <-time.After(30 * time.Second):
 			_ = syscall.Kill(-server.Process.Pid, syscall.SIGKILL)
 			<-done
+			return fmt.Errorf("%s did not shut down cleanly within 30s (%w)", d.Engine, <-waitErr)
 		}
 	}
 
 	rootNoPass := db.Conn{Socket: params.socket, User: "root"}
 	if err := waitFor(ctx, 60*time.Second, waitErr, func(c context.Context) error { return db.Ping(c, rootNoPass) }); err != nil {
-		stop()
+		_ = stop()
 		return "", errs.Wrap(err, errs.ProcessFailed, "start %s for initialization", d.Engine).WithHint("log tail:\n%s", supervisor.Tail(params.logError, 15))
 	}
 	setup := []string{
@@ -231,10 +262,12 @@ func ensureTemplate(ctx context.Context, p paths.Paths, d *runtime.Database, log
 		"FLUSH PRIVILEGES",
 	}
 	if err := db.Exec(ctx, rootNoPass, setup...); err != nil {
-		stop()
+		_ = stop()
 		return "", errs.Wrap(err, errs.ProcessFailed, "configure database template")
 	}
-	stop()
+	if err := stop(); err != nil {
+		return "", errs.Wrap(err, errs.ProcessFailed, "stop %s after template initialization", d.Engine).WithHint("log tail:\n%s", supervisor.Tail(params.logError, 15))
+	}
 	_ = os.Remove(filepath.Join(datadir, "auto.cnf"))
 	if err := os.MkdirAll(filepath.Dir(final), 0o755); err != nil {
 		return "", err
@@ -257,7 +290,7 @@ func waitFor(ctx context.Context, timeout time.Duration, exited <-chan error, ch
 		}
 		select {
 		case e := <-exited:
-			return fmt.Errorf("server exited: %v", e)
+			return fmt.Errorf("server exited: %w", e)
 		case <-ctx.Done():
 			return fmt.Errorf("timed out: %w", err)
 		case <-time.After(100 * time.Millisecond):
@@ -289,12 +322,9 @@ func versionAtLeast(v, min string) bool {
 }
 
 func hashString(s string) uint32 {
-	var h uint32 = 2166136261
-	for i := 0; i < len(s); i++ {
-		h ^= uint32(s[i])
-		h *= 16777619
-	}
-	return h
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(s))
+	return h.Sum32()
 }
 
 // EnsureTemplate pre-builds the database template for a server distribution (used by setup

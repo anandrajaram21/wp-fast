@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -105,12 +106,15 @@ func (m *Manager) queryLatestWordPress(ctx context.Context) (string, error) {
 		return "", err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("version-check returned HTTP %d", resp.StatusCode)
+	}
 	var body struct {
 		Offers []struct {
 			Current string `json:"current"`
 		} `json:"offers"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&body); err != nil {
 		return "", err
 	}
 	if len(body.Offers) == 0 || !wpVersionRe.MatchString(body.Offers[0].Current) {

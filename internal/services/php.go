@@ -78,17 +78,31 @@ func WritePHPConfig(l Layout, o PHPOptions) error {
 	if err := os.Chmod(l.Run, 0o700); err != nil {
 		return err
 	}
-	for _, d := range []string{l.Sessions(), l.LoginDir(), filepath.Dir(l.PHPErrorLog()), l.PHPOverridesDir()} {
+	for _, d := range []string{l.Sessions(), l.LoginDir()} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			return err
+		}
+		if err := os.Chmod(d, 0o700); err != nil {
+			return err
+		}
+	}
+	for _, d := range []string{filepath.Dir(l.PHPErrorLog()), l.PHPOverridesDir()} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			return err
 		}
 	}
 	sendmail := ""
 	if o.MailpitBin != "" {
-		sendmail = fmt.Sprintf("'%s' sendmail -S 127.0.0.1:%d", o.MailpitBin, o.SMTPPort)
+		quotedBin := "'" + strings.ReplaceAll(o.MailpitBin, "'", `'\''`) + "'"
+		sendmail = fmt.Sprintf("%s sendmail -S 127.0.0.1:%d", quotedBin, o.SMTPPort)
 	}
-	fpmIni := fmt.Sprintf(phpIniCommon, l.PHPOverridesDir(), "512M", 300, "Off", l.PHPErrorLog(), l.Sessions(), sendmail, l.MySQLSocket(), o.CABundle)
-	cliIni := fmt.Sprintf(phpIniCommon, l.PHPOverridesDir(), "-1", 0, "On", l.PHPErrorLog(), l.Sessions(), sendmail, l.MySQLSocket(), o.CABundle)
+	iniEsc := func(s string) string {
+		s = strings.ReplaceAll(s, "\r", "")
+		s = strings.ReplaceAll(s, "\n", "")
+		return strings.ReplaceAll(s, `"`, `\"`)
+	}
+	fpmIni := fmt.Sprintf(phpIniCommon, iniEsc(l.PHPOverridesDir()), "512M", 300, "Off", iniEsc(l.PHPErrorLog()), iniEsc(l.Sessions()), iniEsc(sendmail), iniEsc(l.MySQLSocket()), iniEsc(o.CABundle))
+	cliIni := fmt.Sprintf(phpIniCommon, iniEsc(l.PHPOverridesDir()), "-1", 0, "On", iniEsc(l.PHPErrorLog()), iniEsc(l.Sessions()), iniEsc(sendmail), iniEsc(l.MySQLSocket()), iniEsc(o.CABundle))
 	cliIni = strings.Replace(cliIni, "error_log = ", "; error_log (stderr in CLI) = ", 1)
 	if err := fsutil.WriteFileAtomic(l.PHPIni(), []byte(fpmIni), 0o644); err != nil {
 		return err
@@ -126,6 +140,9 @@ clear_env = no
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
+		if strings.ContainsAny(k, "[]=\r\n") {
+			continue
+		}
 		fmt.Fprintf(&b, "env[%s] = %q\n", k, o.Env[k])
 	}
 	return b.String()

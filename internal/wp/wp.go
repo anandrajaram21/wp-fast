@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	_ "embed"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"math/big"
 	"os"
@@ -20,6 +21,7 @@ import (
 	"github.com/anandrajaram21/wp-fast/internal/db"
 	"github.com/anandrajaram21/wp-fast/internal/errs"
 	"github.com/anandrajaram21/wp-fast/internal/fsutil"
+	"github.com/anandrajaram21/wp-fast/internal/site"
 )
 
 //go:embed assets/wpf-mu-plugin.php
@@ -106,12 +108,18 @@ if ( ! defined( 'ABSPATH' ) ) {
 require_once ABSPATH . 'wp-settings.php';
 `
 
+var (
+	tablePrefixRe     = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
+	findTablePrefixRe = regexp.MustCompile(`\$table_prefix\s*=\s*['"]([A-Za-z0-9_]+)['"]`)
+	multisiteDefineRe = regexp.MustCompile(`(?m)^[ \t]*define\(\s*['"]MULTISITE['"]\s*,`)
+)
+
 // GenerateConfig renders a wp-config.php with fresh salts.
 func GenerateConfig(o ConfigOptions) ([]byte, error) {
 	if o.TablePrefix == "" {
 		o.TablePrefix = "wp_"
 	}
-	if !regexp.MustCompile(`^[A-Za-z0-9_]+$`).MatchString(o.TablePrefix) {
+	if !tablePrefixRe.MatchString(o.TablePrefix) {
 		return nil, errs.New(errs.InvalidInput, "invalid table prefix %q", o.TablePrefix)
 	}
 	var salts strings.Builder
@@ -134,7 +142,7 @@ func WriteConfig(webroot string, o ConfigOptions) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return true, fsutil.WriteFileAtomic(filepath.Join(webroot, "wp-config.php"), b, 0o644)
+	return true, fsutil.WriteFileAtomic(filepath.Join(webroot, "wp-config.php"), b, 0o600)
 }
 
 // ConfigPath returns the wp-config.php location WordPress would use, or "".
@@ -149,6 +157,13 @@ func ConfigPath(webroot string) string {
 	return ""
 }
 
+func configPerm(path string) os.FileMode {
+	if info, err := os.Stat(path); err == nil {
+		return info.Mode().Perm() & 0o600
+	}
+	return 0o600
+}
+
 // PatchDBSettings rewrites the DB_NAME/DB_USER/DB_PASSWORD/DB_HOST values of an existing
 // wp-config.php (used when importing or adopting a site) and returns the table prefix.
 func PatchDBSettings(path string) (prefix string, err error) {
@@ -157,42 +172,53 @@ func PatchDBSettings(path string) (prefix string, err error) {
 		return "", err
 	}
 	src := string(b)
-	for name, value := range map[string]string{"DB_NAME": db.Name, "DB_USER": db.User, "DB_PASSWORD": db.Password, "DB_HOST": "localhost"} {
-		src = replaceDefine(src, name, value)
+	for _, kv := range [][2]string{{"DB_NAME", db.Name}, {"DB_USER", db.User}, {"DB_PASSWORD", db.Password}, {"DB_HOST", "localhost"}} {
+		src = replaceDefine(src, kv[0], kv[1])
 	}
-	if err := fsutil.WriteFileAtomic(path, []byte(src), 0o644); err != nil {
+	if err := fsutil.WriteFileAtomic(path, []byte(src), configPerm(path)); err != nil {
 		return "", err
 	}
-	if m := regexp.MustCompile(`\$table_prefix\s*=\s*['"]([A-Za-z0-9_]+)['"]`).FindStringSubmatch(src); m != nil {
+	if m := findTablePrefixRe.FindStringSubmatch(src); m != nil {
 		return m[1], nil
 	}
 	return "wp_", nil
 }
 
-// replaceDefine replaces the string value in define( 'NAME', '...' ), handling either quote
-// style and escaped quotes inside the value.
+// replaceDefine replaces the string value in a non-commented define( 'NAME', '...' ),
+// handling either quote style and escaping the replacement for the surrounding quote.
 func replaceDefine(src, name, value string) string {
-	re := regexp.MustCompile(`define\(\s*['"]` + name + `['"]\s*,\s*`)
-	loc := re.FindStringIndex(src)
-	if loc == nil {
-		return src
-	}
-	i := loc[1]
-	if i >= len(src) || (src[i] != '\'' && src[i] != '"') {
-		return src
-	}
-	q := src[i]
-	j := i + 1
-	for j < len(src) && src[j] != q {
-		if src[j] == '\\' {
+	re := regexp.MustCompile(`define\(\s*['"]` + regexp.QuoteMeta(name) + `['"]\s*,\s*`)
+	for _, loc := range re.FindAllStringIndex(src, -1) {
+		if inLineComment(src, loc[0]) {
+			continue
+		}
+		i := loc[1]
+		if i >= len(src) || (src[i] != '\'' && src[i] != '"') {
+			continue
+		}
+		q := src[i]
+		j := i + 1
+		for j < len(src) && src[j] != q {
+			if src[j] == '\\' {
+				j++
+			}
 			j++
 		}
-		j++
+		if j >= len(src) {
+			return src
+		}
+		escaped := strings.ReplaceAll(value, `\`, `\\`)
+		escaped = strings.ReplaceAll(escaped, string(q), `\`+string(q))
+		return src[:i+1] + escaped + src[j:]
 	}
-	if j >= len(src) {
-		return src
-	}
-	return src[:i+1] + value + src[j:]
+	return src
+}
+
+// inLineComment reports whether offset pos falls after //, #, or inside /* on its line.
+func inLineComment(src string, pos int) bool {
+	lineStart := strings.LastIndexByte(src[:pos], '\n') + 1
+	prefix := strings.TrimSpace(src[lineStart:pos])
+	return strings.HasPrefix(prefix, "//") || strings.HasPrefix(prefix, "#") || strings.HasPrefix(prefix, "/*") || strings.HasPrefix(prefix, "*")
 }
 
 const saltChars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#$%^&*()-_[]{}<>~+=,.;:/?|"
@@ -243,16 +269,37 @@ func (c CLI) Run(ctx context.Context, args ...string) (string, error) {
 		if msg == "" {
 			msg = strings.TrimSpace(stdout.String())
 		}
-		return stdout.String(), errs.New(errs.ProcessFailed, "wp %s failed: %s", strings.Join(redact(args), " "), msg)
+		if msg == "" {
+			return stdout.String(), errs.Wrap(err, errs.ProcessFailed, "wp %s failed", strings.Join(redact(args), " "))
+		}
+		return stdout.String(), errs.Wrap(err, errs.ProcessFailed, "wp %s failed: %s", strings.Join(redact(args), " "), msg)
 	}
 	return stdout.String(), nil
 }
 
+func isSecretFlag(flag string) bool {
+	switch flag {
+	case "--admin_password", "--user_pass", "--dbpass", "--password":
+		return true
+	}
+	return false
+}
+
 func redact(args []string) []string {
 	out := make([]string, len(args))
+	maskNext := false
 	for i, a := range args {
-		if strings.HasPrefix(a, "--admin_password=") || strings.HasPrefix(a, "--user_pass=") {
-			a = a[:strings.Index(a, "=")+1] + "***"
+		if maskNext {
+			out[i] = "***"
+			maskNext = false
+			continue
+		}
+		if name, _, hasEq := strings.Cut(a, "="); hasEq && isSecretFlag(name) {
+			out[i] = name + "=***"
+			continue
+		}
+		if isSecretFlag(a) {
+			maskNext = true
 		}
 		out[i] = a
 	}
@@ -265,6 +312,12 @@ type LoginLink struct {
 	Expires time.Time `json:"expires_at"`
 }
 
+type loginTokenPayload struct {
+	User     string `json:"user"`
+	Redirect string `json:"redirect"`
+	Expires  int64  `json:"expires"`
+}
+
 // IssueLoginToken creates a one-time login token for user, consumed by the mu-plugin.
 func IssueLoginToken(loginDir, user, redirect string, ttl time.Duration) (*LoginLink, error) {
 	raw := make([]byte, 32)
@@ -273,13 +326,20 @@ func IssueLoginToken(loginDir, user, redirect string, ttl time.Duration) (*Login
 	}
 	token := hex.EncodeToString(raw)
 	sum := sha256Hex(token)
-	exp := time.Now().Add(ttl)
-	payload := fmt.Sprintf(`{"user":%q,"redirect":%q,"expires":%d}`, user, redirect, exp.Unix())
+	exp := time.Now().UTC().Add(ttl)
+	payload, err := json.Marshal(loginTokenPayload{
+		User:     user,
+		Redirect: redirect,
+		Expires:  exp.Unix(),
+	})
+	if err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(loginDir, 0o700); err != nil {
 		return nil, err
 	}
 	pruneExpired(loginDir)
-	if err := fsutil.WriteFileAtomic(filepath.Join(loginDir, sum+".json"), []byte(payload), 0o600); err != nil {
+	if err := fsutil.WriteFileAtomic(filepath.Join(loginDir, sum+".json"), payload, 0o600); err != nil {
 		return nil, err
 	}
 	return &LoginLink{Token: token, Expires: exp}, nil
@@ -294,14 +354,19 @@ func pruneExpired(dir string) {
 	}
 }
 
+var requireOnceRe = regexp.MustCompile(`(?m)^[ \t]*require_once\b`)
+
 // AddMultisiteConstants inserts the multisite constants into wp-config.php (idempotent).
 func AddMultisiteConstants(path, domain string, subdomains bool) error {
+	if !site.ValidDomain(domain) {
+		return errs.New(errs.InvalidInput, "invalid multisite domain %q", domain)
+	}
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return err
 	}
 	src := string(b)
-	if strings.Contains(src, "'MULTISITE'") {
+	if multisiteDefineRe.MatchString(src) {
 		return nil
 	}
 	block := fmt.Sprintf(`define( 'WP_ALLOW_MULTISITE', true );
@@ -315,10 +380,29 @@ define( 'BLOG_ID_CURRENT_SITE', 1 );
 	marker := "/* That's all, stop editing!"
 	i := strings.Index(src, marker)
 	if i < 0 {
-		i = strings.Index(src, "require_once")
+		if loc := requireOnceRe.FindStringIndex(src); loc != nil {
+			i = loc[0]
+		}
 	}
 	if i < 0 {
 		return errs.New(errs.InvalidInput, "cannot find where to add multisite constants in %s", path)
 	}
-	return fsutil.WriteFileAtomic(path, []byte(src[:i]+block+"\n"+src[i:]), 0o644)
+	return fsutil.WriteFileAtomic(path, []byte(src[:i]+block+"\n"+src[i:]), configPerm(path))
+}
+
+// UpdateMultisiteDomain updates DOMAIN_CURRENT_SITE in wp-config.php if present.
+func UpdateMultisiteDomain(path, domain string) error {
+	if !site.ValidDomain(domain) {
+		return errs.New(errs.InvalidInput, "invalid multisite domain %q", domain)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	src := string(b)
+	updated := replaceDefine(src, "DOMAIN_CURRENT_SITE", domain)
+	if updated == src {
+		return nil
+	}
+	return fsutil.WriteFileAtomic(path, []byte(updated), configPerm(path))
 }

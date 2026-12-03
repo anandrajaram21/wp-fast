@@ -377,7 +377,7 @@ func runtimeCmd(e *env) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if err := a.Runtimes.Remove(runtime.Kind(args[0]), args[1]); err != nil {
+			if err := a.Runtimes.Remove(cmd.Context(), runtime.Kind(args[0]), args[1]); err != nil {
 				return err
 			}
 			return e.out.Result(map[string]string{"removed": args[0] + " " + args[1]}, func(w io.Writer) { fmt.Fprintf(w, "✓ removed %s %s\n", args[0], args[1]) })
