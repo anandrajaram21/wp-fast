@@ -34,6 +34,7 @@
 | `WPF_JSON=1` | Force `--json` output on all commands (including unknown-command/flag errors) |
 | `WPF_NONINTERACTIVE=1` | Disable all interactive prompts and sudo password prompts |
 | `WPF_HOME=<dir>` | Isolate all `wpf` state (CA, registry, sockets, runtimes) from `~/.wpf` |
+| `WPF_HOSTS_FILE=<file>` | Manage this hosts file instead of `/etc/hosts`, never using the privileged helper (use it together with `WPF_HOME` for sandboxes) |
 | `NO_COLOR=1` | Disable ANSI terminal colors |
 
 ## Exit codes

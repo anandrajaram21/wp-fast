@@ -90,7 +90,8 @@ wpf delete <site> --yes
 To test `wpf` or reproduce an issue without touching your real `~/.wpf` setup, sites, keychain, or `/etc/hosts`:
 
 ```sh
-export WPF_HOME=/tmp/wpf-test
+export WPF_HOME=/tmp/wpf-test WPF_HOSTS_FILE=/tmp/wpf-test/hosts
+mkdir -p "$WPF_HOME" && touch "$WPF_HOSTS_FILE"   # keeps the real /etc/hosts block untouched
 wpf config set http_port 18080
 wpf config set https_port 18443
 wpf create demo

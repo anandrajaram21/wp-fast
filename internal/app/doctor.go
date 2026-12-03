@@ -62,7 +62,7 @@ func (a *App) Doctor(ctx context.Context) *Report {
 	}
 	r.add(Step{Name: "autostart", OK: true, Detail: map[bool]string{true: "daemon starts at login", false: "off (enable with `wpf daemon autostart`)"}[AutostartInstalled()]})
 
-	m := &hosts.Manager{File: hosts.DefaultFile}
+	m := hosts.FromEnv(false)
 	if !m.Lookup(a.MailpitHost()) {
 		r.add(Step{Name: "hosts:mailpit", OK: false, Detail: a.MailpitHost() + " is missing from /etc/hosts", Fix: "wpf setup"})
 	}

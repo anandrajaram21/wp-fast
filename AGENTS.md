@@ -34,7 +34,7 @@ Goals, in priority order:
 
 Run `just check` before every commit; do not commit if it fails. Run `just test-integration` when touching `app`, `daemon`, `services`, `router`, `fcgi`, `runtime` or `wp`.
 
-To try the CLI without touching your real setup, use an isolated home: `WPF_HOME=/tmp/wpfh ./bin/wpf create demo`. Reach it with `curl --resolve demo.local:443:127.0.0.1 --cacert /tmp/wpfh/ca/rootCA.pem https://demo.local/`. Never run `wpf setup` in automated contexts: it modifies the system keychain, `/etc/hosts` and sudoers.
+To try the CLI without touching your real setup, use an isolated home and hosts file: `WPF_HOME=/tmp/wpfh WPF_HOSTS_FILE=/tmp/wpfh/hosts ./bin/wpf create demo` (create the hosts file first, and move the ports off 80/443 with `wpf config set`). Without `WPF_HOSTS_FILE`, a machine where `wpf setup` ran lets the privileged helper replace the real `/etc/hosts` block. The `app`, `cli` and `mcp` tests set it in `TestMain`; do the same in any new test package that creates or deletes sites. Reach it with `curl --resolve demo.local:443:127.0.0.1 --cacert /tmp/wpfh/ca/rootCA.pem https://demo.local/`. Never run `wpf setup` in automated contexts: it modifies the system keychain, `/etc/hosts` and sudoers.
 
 ## Architecture
 

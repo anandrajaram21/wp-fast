@@ -186,3 +186,25 @@ func TestManagerSyncSetupRequired(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+func TestFromEnvNeverUsesHelper(t *testing.T) {
+	path := readOnlyHosts(t)
+	t.Setenv(FileEnv, path)
+	m := FromEnv(false)
+	if m.File != path || !m.DirectOnly {
+		t.Fatalf("FromEnv = %+v", m)
+	}
+	// Even with a (fake) helper present, an overridden hosts file is never handed to it.
+	helper := filepath.Join(t.TempDir(), "helper")
+	if err := os.WriteFile(helper, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	m.HelperPath = helper
+	if _, err := m.Sync(context.Background(), []string{"a.local"}); !errs.Is(err, errs.SetupRequired) {
+		t.Fatalf("err = %v", err)
+	}
+	t.Setenv(FileEnv, "")
+	if m := FromEnv(false); m.File != DefaultFile || m.DirectOnly {
+		t.Fatalf("default FromEnv = %+v", m)
+	}
+}

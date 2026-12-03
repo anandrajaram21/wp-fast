@@ -28,6 +28,12 @@ func TestSiteLifecycle(t *testing.T) {
 	}
 	t.Setenv("WPF_HOME", home)
 	_ = os.MkdirAll(home, 0o755)
+	// Never touch the real /etc/hosts (the helper would replace its wpf block with test names).
+	hostsFile := filepath.Join(home, "hosts")
+	if err := os.WriteFile(hostsFile, []byte("127.0.0.1 localhost\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("WPF_HOSTS_FILE", hostsFile)
 	cfg := config.Defaults()
 	cfg.HTTPPort, cfg.HTTPSPort, cfg.MailHTTPPort, cfg.MailSMTPPort, cfg.FirstDBPort = 18080, 18443, 18025, 11025, 20000
 	if err := config.Save(filepath.Join(home, "config.json"), cfg); err != nil {

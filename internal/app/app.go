@@ -188,7 +188,7 @@ func (a *App) syncHosts(ctx context.Context) string {
 	if err != nil {
 		return err.Error()
 	}
-	m := &hosts.Manager{File: hosts.DefaultFile, HelperPath: hosts.DefaultHelperPath, Interactive: a.Interactive}
+	m := hosts.FromEnv(a.Interactive)
 	if _, err := m.Sync(ctx, names); err != nil {
 		e := errs.As(err)
 		if e.Hint != "" {

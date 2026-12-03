@@ -191,6 +191,20 @@ type Manager struct {
 	HelperPath  string // default /usr/local/libexec/wpf-helper
 	Interactive bool   // allow an interactive sudo password prompt as a last resort
 	Runner      privileged.Runner
+	// DirectOnly never uses the privileged helper (which always edits /etc/hosts); File must be writable.
+	DirectOnly bool
+}
+
+// FileEnv names an environment variable that points wpf at another hosts file. Isolated test
+// homes (WPF_HOME=/tmp/...) use it so they never rewrite the real /etc/hosts block.
+const FileEnv = "WPF_HOSTS_FILE"
+
+// FromEnv returns a Manager for the hosts file selected by WPF_HOSTS_FILE, or /etc/hosts.
+func FromEnv(interactive bool) *Manager {
+	if f := os.Getenv(FileEnv); f != "" {
+		return &Manager{File: f, DirectOnly: true}
+	}
+	return &Manager{File: DefaultFile, HelperPath: DefaultHelperPath, Interactive: interactive}
 }
 
 func (m *Manager) file() string {
@@ -231,6 +245,9 @@ func (m *Manager) Sync(ctx context.Context, hostnames []string) (bool, error) {
 	}
 	if unix.Access(path, unix.W_OK) == nil {
 		return true, writeDirect(path, next)
+	}
+	if m.DirectOnly {
+		return false, errs.New(errs.SetupRequired, "%s is not writable", path).WithHint("unset %s or make the file writable", FileEnv)
 	}
 	if !fsutil.Exists(m.helper()) {
 		return false, errs.New(errs.SetupRequired, "hosts file not updated").

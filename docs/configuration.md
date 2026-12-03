@@ -106,6 +106,13 @@ WPF_HOME=/tmp/wpf-sandbox wpf config set https_port 18443
 WPF_HOME=/tmp/wpf-sandbox wpf create demo
 ```
 
+`WPF_HOME` does not cover `/etc/hosts`: on a machine where `wpf setup` ran, a sandbox would still rewrite the real hosts block through the privileged helper, dropping your real sites' domains. Point sandboxes at their own hosts file with `WPF_HOSTS_FILE`; wpf then writes only that file and never calls the helper:
+
+```sh
+export WPF_HOME=/tmp/wpf-sandbox WPF_HOSTS_FILE=/tmp/wpf-sandbox/hosts
+touch "$WPF_HOSTS_FILE"
+```
+
 ## Autostart at login
 
 Keep `wpfd` (and whichever sites were running before reboot) coming back automatically at login:

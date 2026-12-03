@@ -556,6 +556,7 @@ func schemaCmd(e *env) *cobra.Command {
 				"global_flags": global,
 				"env_vars": map[string]string{
 					"WPF_HOME":           "override wpf state directory (default ~/.wpf)",
+					"WPF_HOSTS_FILE":     "manage this hosts file instead of /etc/hosts, never via the privileged helper (for sandboxes)",
 					"WPF_JSON":           "set to 1 to force JSON output on all commands",
 					"WPF_NONINTERACTIVE": "set to 1 to disable interactive prompts",
 				},
