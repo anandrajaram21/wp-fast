@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/fcgi"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"os"
 	"path/filepath"
 	"strings"
@@ -327,5 +328,61 @@ func TestPHPParams(t *testing.T) {
 		if p[k] != want {
 			t.Errorf("%s = %q, want %q", k, p[k], want)
 		}
+	}
+}
+
+// A POST must not poison its HTTP/1.1 keep-alive connection: later PHP requests on the same
+// connection have to get real responses, not empty 200s from a cancelled connection context.
+func TestKeepAliveAfterPOST(t *testing.T) {
+	root := t.TempDir()
+	writeFiles(t, root, "index.php", "foo.php")
+	socket := shortSocketPath(t)
+	got := make(chan captured, 10)
+	startFakeFPM(t, socket, got)
+	s := newTestServer(t, []Route{{
+		Name: "mysite", Hosts: []string{"mysite.local"}, DocRoot: root, FPMSocket: socket, Running: true,
+	}}, nil)
+	ts := httptest.NewServer(s.Handler())
+	defer ts.Close()
+
+	reused := 0
+	send := func(method string, body io.Reader) string {
+		t.Helper()
+		req, err := http.NewRequest(method, ts.URL+"/foo.php", body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Host = "mysite.local"
+		if body != nil {
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		}
+		trace := &httptrace.ClientTrace{GotConn: func(i httptrace.GotConnInfo) {
+			if i.Reused {
+				reused++
+			}
+		}}
+		resp, err := ts.Client().Do(req.WithContext(httptrace.WithClientTrace(req.Context(), trace)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		select {
+		case <-got:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s never reached PHP (response %d %q)", method, resp.StatusCode, b)
+		}
+		return string(b)
+	}
+	if b := send("POST", strings.NewReader("field=value")); b != "hello from php" {
+		t.Fatalf("POST body = %q", b)
+	}
+	for i := range 3 {
+		if b := send("GET", nil); b != "hello from php" {
+			t.Fatalf("GET #%d after POST = %q, want the PHP response", i, b)
+		}
+	}
+	if reused == 0 {
+		t.Fatal("test did not exercise a reused keep-alive connection")
 	}
 }

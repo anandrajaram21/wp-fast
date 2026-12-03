@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -33,7 +34,7 @@ const maxHeaderBytes = 1 << 20 // 1 MiB
 type Request struct {
 	Params    map[string]string
 	Body      io.Reader // may be nil
-	AbortBody func()    // optional; called on Close to unblock a stalled Body.Read
+	AbortBody func()    // optional; called on Close/cancel only while a Body.Read may still be blocked
 	Stderr    io.Writer // may be nil; receives the application's stderr stream
 }
 
@@ -58,10 +59,9 @@ func (c *Client) Do(ctx context.Context, req *Request) (*Response, error) {
 	}
 
 	x := &exchange{conn: conn, abortBody: req.AbortBody}
+	x.bodyDone.Store(req.Body == nil)
 	x.stopCancel = context.AfterFunc(ctx, func() {
-		if x.abortBody != nil {
-			x.abortBody()
-		}
+		x.abortPendingBody()
 		_ = conn.Close()
 	})
 	pr, pw := io.Pipe()
@@ -136,6 +136,7 @@ type exchange struct {
 	pr         *io.PipeReader
 	body       *bufio.Reader
 	abortBody  func()
+	bodyDone   atomic.Bool // set once the writer will never call Body.Read again
 	stopCancel func() bool
 	wg         sync.WaitGroup
 	closeOnce  sync.Once
@@ -148,9 +149,7 @@ func (x *exchange) Read(p []byte) (int, error) { return x.body.Read(p) }
 func (x *exchange) Close() error {
 	x.closeOnce.Do(func() {
 		x.stopCancel()
-		if x.abortBody != nil {
-			x.abortBody()
-		}
+		x.abortPendingBody()
 		_ = x.pr.Close()
 		_ = x.conn.Close()
 		x.wg.Wait()
@@ -158,10 +157,21 @@ func (x *exchange) Close() error {
 	return nil
 }
 
+// abortPendingBody unblocks a Body.Read that may still be in progress (a client that stalls
+// mid-upload while PHP has already answered). It must not fire once the body has been fully
+// read: on HTTP/1.1 the server then starts a background read on the connection, and an
+// expired read deadline would cancel every later request on that keep-alive connection.
+func (x *exchange) abortPendingBody() {
+	if x.abortBody != nil && !x.bodyDone.Load() {
+		x.abortBody()
+	}
+}
+
 // write sends BEGIN_REQUEST, PARAMS and STDIN. It runs concurrently with read so a script
 // that produces output before consuming its input cannot deadlock the exchange.
 func (x *exchange) write(req *Request) {
 	defer x.wg.Done()
+	defer x.bodyDone.Store(true) // the writer never reads the body after it returns
 	w := bufio.NewWriterSize(x.conn, maxContent+headerLen+8)
 	connErr := writeBeginRequest(w)
 	if connErr == nil {
@@ -179,6 +189,9 @@ func (x *exchange) write(req *Request) {
 		buf := make([]byte, 32*1024)
 		for connErr == nil {
 			n, rerr := req.Body.Read(buf)
+			if rerr != nil {
+				x.bodyDone.Store(true)
+			}
 			if n > 0 {
 				connErr = writeRecord(w, typeStdin, buf[:n])
 				if connErr == nil {
