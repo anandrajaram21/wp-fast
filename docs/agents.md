@@ -111,12 +111,12 @@ wpf mcp config        # prints config snippets for Claude Code, Codex, Cursor, C
 | --- | --- | --- |
 | `site_list` | read-only | List all sites with status, URL, PHP, and database |
 | `site_info` | read-only | Full details: URLs, paths, versions, DB credentials, log paths |
-| `site_create` | mutating · open-world | Create, install, and start a new WordPress site (or from blueprint/SQL) |
-| `site_init` | mutating · open-world | Adopt an existing directory as a `wpf` site |
+| `site_create` | mutating · open-world | Create, install, and start a new WordPress site (or from blueprint/SQL; `vip`, `vip_repo`, `vip_mu_plugins` for WordPress VIP) |
+| `site_init` | mutating · open-world | Adopt an existing directory as a `wpf` site (accepts the same VIP options) |
 | `site_start` | idempotent | Start a site (no-op if running) |
 | `site_stop` | idempotent | Stop a site (no-op if stopped) |
 | `site_restart` | mutating | Restart PHP-FPM and database |
-| `site_set` | mutating · open-world | Change PHP, domain, HTTPS, aliases, or database engine |
+| `site_set` | mutating · open-world | Change PHP, domain, HTTPS, aliases, database engine, or WordPress VIP mode (`vip`, `vip_repo`, `vip_mu_plugins`) |
 | `site_clone` | mutating | Clone files + database under a new name, rewriting URLs |
 | `site_export` | mutating | Export files + fresh DB dump + `wpf.json` to `.zip` |
 | `site_import` | mutating · open-world | Create a site from a `.zip` or directory (rewrites URLs) |

@@ -50,6 +50,7 @@ flowchart LR
 
 - **Pre-initialized DB templates:** On first use of a MySQL/MariaDB version, `internal/services` initializes a clean template data directory under `~/.wpf/templates/` once. Creating a new site copies that template with APFS `clonefile` (copy-on-write on macOS) or fast tree copy, avoiding a 5–10 second `mysqld --initialize` on every site.
 - **Cached WordPress core:** WordPress tarballs are downloaded once and cloned into `app/public/`.
+- **Cached VIP mu-plugins:** For [WordPress VIP](vip.md) sites, `internal/runtime` resolves a `vip-go-mu-plugins-built` branch to a commit (git smart-HTTP ref advertisement, no API token), downloads that commit's tarball once into `~/.wpf/runtimes/vip-mu-plugins/<sha>/`, and `internal/app` clones it into `wp-content/mu-plugins/` the same way as core. `app.startSite` re-syncs it when `wpf.json` pins another commit; the daemon never downloads it.
 - **Parallel runtime downloads:** `app.prepare` downloads PHP, database, Mailpit, and WP-CLI concurrently and cancels siblings immediately on the first error.
 
 ## Security model

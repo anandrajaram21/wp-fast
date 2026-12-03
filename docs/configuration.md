@@ -58,6 +58,8 @@ Every site directory has a `wpf.json` that you can commit to Git so teammates re
 }
 ```
 
+WordPress VIP sites also carry `"platform": "vip"` and a `vip` object with the pinned `vip-go-mu-plugins-built` commit (`mu_plugins`) and the linked VIP repository relative to the site directory (`repo`). Regular sites omit both keys. See [WordPress VIP](vip.md).
+
 > [!IMPORTANT]
 > Prefer `wpf set` over editing `wpf.json` directly while a site is registered — `wpf set` keeps `/etc/hosts`, router routes, database URLs, and multisite tables in sync.
 
@@ -87,6 +89,7 @@ Generated runtime configs (`php.ini`, `php-fpm.conf`, `my.cnf`) live under `~/.w
 wpf runtime list                  # show installed and downloadable versions
 wpf runtime install php 8.3       # pre-download a version
 wpf runtime remove php 8.2 --yes  # reclaim disk space
+wpf runtime install vip-mu-plugins master  # cache WordPress VIP's mu-plugins (see vip.md)
 ```
 
 To use locally installed binaries from Nix, Homebrew, or your OS package manager (for example, to enable Xdebug or run MariaDB on macOS), pass `system`:

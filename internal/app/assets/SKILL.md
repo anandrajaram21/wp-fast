@@ -34,6 +34,7 @@ description: Run, inspect and manage local WordPress sites with the wpf CLI or i
 | Captured email | `wpf mail list [site] --json`, `wpf mail read latest --json` (`--all` across all sites) |
 | Logs | `wpf logs [site] --service php -n 100` (`php`, `fpm`, `mysql`, `access`, `web`) |
 | Change PHP / domain / HTTPS | `wpf set [site] --php 8.3`, `--domain new.local`, `--https off`, `--db mariadb:system` |
+| WordPress VIP sites | `wpf create <name> --vip [--vip-repo <repo>]`, `wpf set [site] --vip on\|off`, `--vip-mu-plugins master` to update; `wpf info --json` shows `platform` and `vip.mu_plugins`. VIP's admin user is `vipgo` (the login `admin` is forbidden on VIP) |
 | Shell with `wp`, `php`, `mysql` on PATH | `eval "$(wpf env [site])"` |
 | Discover full CLI schema | `wpf schema` |
 

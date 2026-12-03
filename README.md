@@ -90,6 +90,7 @@ Typical timings on an Apple Silicon Mac (runtimes cached):
 - **HTTPS that just works.** `wpf setup` trusts a local CA name-constrained to reserved local TLDs (`.local`, `.test`, `.localhost`, `.internal`, `.example`). Every site gets a valid certificate on the fly, including `*.domain` for subdomain multisite, and PHP trusts the CA for loopback requests. See [Getting Started](docs/getting-started.md#https--hosts-file).
 - **Sites anywhere.** A site is a plain folder with `wpf.json`, `app/public/`, `conf/`, and `logs/`. Put sites anywhere (`wpf create ~/code/x`) or adopt an existing repo (`wpf init`). See [Getting Started](docs/getting-started.md#site-layout).
 - **Built for AI agents.** `--json` (or `WPF_JSON=1`) on every command, structured errors with fix hints, `wpf schema`, read-only SQL by default, one-time wp-admin login links, captured email via Mailpit, per-site `AGENTS.md`/`CLAUDE.md`/`.mcp.json`, and a built-in **MCP server** (`wpf mcp`) with 34 tools. See [For AI Agents](docs/agents.md).
+- **WordPress VIP mode.** `wpf create client --vip --vip-repo ~/code/client-repo` (or `wpf set --vip on`) runs VIP's platform mu-plugins, VIP's local wp-config and sunrise, and your VIP repository natively, without Docker. See [WordPress VIP](docs/vip.md).
 - **Polished CLI.** TTY-aware colors, aligned tables, and status badges for humans; automatically plain when piped or when `NO_COLOR` is set.
 
 ## Documentation
@@ -99,6 +100,7 @@ Typical timings on an Apple Silicon Mac (runtimes cached):
 | [Getting Started](docs/getting-started.md) | Install, `wpf setup`, automatic HTTPS & CA trust, site layout, `wpf init`, uninstall |
 | [Commands](docs/commands.md) | Full CLI reference — sites, WP-CLI, PHP eval, database, mail, blueprints, daemon |
 | [For AI Agents](docs/agents.md) | JSON contract, exit codes, `wpf schema`, Claude Code plugin, and all 34 MCP tools |
+| [WordPress VIP](docs/vip.md) | VIP mode: platform mu-plugins, VIP wp-config, linking a VIP repo, converting sites, updating the pinned mu-plugins |
 | [Configuration](docs/configuration.md) | Global settings, `wpf.json`, PHP/MySQL config overrides, system runtimes, `WPF_HOME` |
 | [Architecture](docs/architecture.md) | Request flow, daemon design, security model, and Go package map |
 | [Troubleshooting](docs/troubleshooting.md) | `wpf doctor`, port conflicts, Firefox CA trust, Linux ports, macOS MariaDB |

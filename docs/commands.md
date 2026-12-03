@@ -25,7 +25,7 @@ Complete CLI reference for `wpf`. Every command supports `--json` (or `WPF_JSON=
 
 | Command | Description |
 | --- | --- |
-| `wpf create <name\|path>` | Create, install, and start a new WordPress site |
+| `wpf create <name\|path>` | Create, install, and start a new WordPress site (`--vip`, `--vip-repo`, `--vip-mu-plugins` for a [WordPress VIP](vip.md) site) |
 | `wpf init` | Adopt the current directory as a site (empty, existing WP, or `wpf.json`) |
 | `wpf import <zip\|dir>` | Create a site from a backup archive or folder (auto-imports `.sql` & rewrites URLs) |
 | `wpf clone <site> <new-name>` | Duplicate a site's files and database under a new name, rewriting URLs |
@@ -35,7 +35,7 @@ Complete CLI reference for `wpf`. Every command supports `--json` (or `WPF_JSON=
 | `wpf start [site]` | Start a site (idempotent if already running) |
 | `wpf stop [site \| --all]` | Stop one site or every running site |
 | `wpf restart [site]` | Restart PHP-FPM and the database (e.g. after editing `conf/`) |
-| `wpf set [site]` | Change `--php`, `--domain`, `--https on\|off`, `--db`, or `--alias` |
+| `wpf set [site]` | Change `--php`, `--domain`, `--https on\|off`, `--db`, `--alias`, or WordPress VIP mode (`--vip on\|off`, `--vip-repo`, `--vip-mu-plugins`) |
 | `wpf delete [site]` (`rm`) | Stop and delete a site (`--keep-files` to unregister only; `--yes` to skip prompt) |
 
 Common examples:
@@ -50,6 +50,9 @@ wpf set shop --php 8.5
 wpf set shop --domain shop.test --alias www.shop.test
 wpf set shop --https off
 wpf set shop --db mysql:9.7           # migrates data via dump/import
+wpf create client --multisite subdirectory --vip-repo ~/code/client-vip-repo   # WordPress VIP site
+wpf set shop --vip on                 # convert to VIP (see docs/vip.md); --vip off reverts
+wpf set client --vip-mu-plugins master # update the pinned VIP mu-plugins
 wpf delete shop --yes
 ```
 
@@ -139,7 +142,7 @@ wpf blueprint delete woo-starter --yes
 | `wpf daemon status\|start\|stop\|restart\|run` | Manage the background daemon (`wpfd`) |
 | `wpf daemon autostart [--off]` | Launch daemon (and running sites) at login (launchd / systemd user service) |
 | `wpf config get [key]` / `set <key> <val>` | View or edit `~/.wpf/config.json` |
-| `wpf runtime list\|install\|remove` | Manage cached PHP, MySQL, MariaDB, Mailpit, and WP-CLI builds |
+| `wpf runtime list\|install\|remove` | Manage cached PHP, MySQL, MariaDB, Mailpit, WP-CLI builds and VIP mu-plugins commits (`wpf runtime install vip-mu-plugins master`) |
 | `wpf mcp` / `mcp config` / `mcp install` | Run or register the stdio MCP server |
 | `wpf agent install [site]` / `agent skill` | Write/refresh per-site agent files (`--force`) or print `SKILL.md` |
 | `wpf schema` | Print every command, flag, env var, and exit code as JSON |
