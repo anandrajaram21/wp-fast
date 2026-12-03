@@ -55,7 +55,7 @@ func TestSudoNonInteractiveSuccess(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := r.calls[0]
-	if got.name != "sudo" || strings.Join(got.args, " ") != "-n /bin/helper hosts-sync" {
+	if got.name != "sudo" || strings.Join(got.args, " ") != "-n -- /bin/helper hosts-sync" {
 		t.Fatalf("call = %+v", got)
 	}
 }
@@ -73,7 +73,7 @@ func TestPasswordRequiredInteractiveRetries(t *testing.T) {
 	if err := elevator(r, false, true, true).Run(context.Background(), strings.NewReader("data"), "true"); err != nil {
 		t.Fatal(err)
 	}
-	if len(r.calls) != 2 || strings.Join(r.calls[1].args, " ") != "true" || r.calls[1].stdin != "data" {
+	if len(r.calls) != 2 || strings.Join(r.calls[1].args, " ") != "-- true" || r.calls[1].stdin != "data" {
 		t.Fatalf("calls = %+v", r.calls)
 	}
 }

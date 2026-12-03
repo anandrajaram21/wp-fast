@@ -4,6 +4,7 @@
 package certs
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -24,11 +25,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/anandrajaram21/wp-fast/internal/tld"
-
 	"github.com/anandrajaram21/wp-fast/internal/errs"
 	"github.com/anandrajaram21/wp-fast/internal/fsutil"
 	"github.com/anandrajaram21/wp-fast/internal/hosts"
+	"github.com/anandrajaram21/wp-fast/internal/tld"
 )
 
 const (
@@ -37,6 +37,7 @@ const (
 	caValidity   = 10 * 365 * 24 * time.Hour
 	leafValidity = 800 * 24 * time.Hour // Apple caps locally trusted leaves at 825 days.
 	renewBefore  = 30 * 24 * time.Hour
+	maxCacheSize = 512
 )
 
 // Authority is a loaded local CA that issues leaf certificates.
@@ -64,6 +65,21 @@ func LoadOrCreate(dir string) (*Authority, bool, error) {
 		return a, false, nil
 	}
 	if !errs.Is(err, errs.SetupRequired) {
+		return nil, false, err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, false, fmt.Errorf("create CA dir: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	lock, err := fsutil.AcquireLock(ctx, filepath.Join(dir, ".ca.lock"))
+	if err != nil {
+		return nil, false, fmt.Errorf("lock local CA: %w", err)
+	}
+	defer lock.Release()
+	if a, err := Load(dir); err == nil {
+		return a, false, nil
+	} else if !errs.Is(err, errs.SetupRequired) {
 		return nil, false, err
 	}
 	if err := create(dir); err != nil {
@@ -104,7 +120,7 @@ func Load(dir string) (*Authority, error) {
 }
 
 func create(dir string) error {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -124,7 +140,7 @@ func create(dir string) error {
 		MaxPathLenZero:        true,
 		// Even if the CA key leaked, it could only vouch for reserved local domains.
 		PermittedDNSDomainsCritical: true,
-		PermittedDNSDomains:         tld.Allowed,
+		PermittedDNSDomains:         tld.Allowed(),
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
 	if err != nil {
@@ -159,8 +175,8 @@ func (a *Authority) CertPath() string { return filepath.Join(a.dir, caCertFile) 
 // Cert returns the CA certificate.
 func (a *Authority) Cert() *x509.Certificate { return a.cert }
 
-// PEM returns the CA certificate in PEM form.
-func (a *Authority) PEM() []byte { return a.certPEM }
+// PEM returns a copy of the CA certificate in PEM form.
+func (a *Authority) PEM() []byte { return bytes.Clone(a.certPEM) }
 
 // Fingerprint is the hex SHA-256 of the CA certificate.
 func (a *Authority) Fingerprint() string {
@@ -194,6 +210,9 @@ func (a *Authority) Issue(host string) (*tls.Certificate, error) {
 	a.mu.Lock()
 	delete(a.inflight, host)
 	if call.err == nil {
+		if len(a.cache) >= maxCacheSize {
+			clear(a.cache)
+		}
 		a.cache[host] = call.cert
 	}
 	a.mu.Unlock()
@@ -328,9 +347,11 @@ func parseKey(data []byte) (*ecdsa.PrivateKey, error) {
 }
 
 func randomSerial() *big.Int {
-	n, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 127))
+	// RFC 5280 requires a positive serial number (>= 1).
+	limit := new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 127), big.NewInt(1))
+	n, err := rand.Int(rand.Reader, limit)
 	if err != nil {
 		panic(err) // crypto/rand never fails on supported platforms
 	}
-	return n
+	return n.Add(n, big.NewInt(1))
 }

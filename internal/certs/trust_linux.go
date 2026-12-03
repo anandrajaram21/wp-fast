@@ -14,10 +14,14 @@ var bundleCandidates = []string{
 }
 
 func systemRoots() []byte {
-	candidates := bundleCandidates
+	candidates := make([]string, 0, len(bundleCandidates)+2)
+	if f := os.Getenv("SSL_CERT_FILE"); f != "" {
+		candidates = append(candidates, f)
+	}
 	if f := os.Getenv("NIX_SSL_CERT_FILE"); f != "" {
 		candidates = append(candidates, f)
 	}
+	candidates = append(candidates, bundleCandidates...)
 	for _, p := range candidates {
 		if b, err := os.ReadFile(p); err == nil && len(b) > 0 {
 			return b

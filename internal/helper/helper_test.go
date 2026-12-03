@@ -91,7 +91,7 @@ func TestSudoersContent(t *testing.T) {
 	if !strings.Contains(c, "alice ALL=(root) NOPASSWD: "+InstallPath+" hosts-sync\n") {
 		t.Fatalf("content = %q", c)
 	}
-	for _, bad := range []string{"", "a b", "root\nALL ALL=(ALL) ALL", "x,y"} {
+	for _, bad := range []string{"", "a b", "root\nALL ALL=(ALL) ALL", "x,y", "ALL", "all", "Defaults"} {
 		if _, err := SudoersContent(bad); err == nil {
 			t.Errorf("accepted user %q", bad)
 		}

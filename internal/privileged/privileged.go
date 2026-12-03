@@ -28,6 +28,10 @@ type Exec struct{}
 func (Exec) Run(ctx context.Context, stdin io.Reader, name string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Stdin = stdin
+	// Force C locale on non-interactive sudo probes so needsPassword() matches regardless of user locale.
+	if name == "sudo" && len(args) > 0 && args[0] == "-n" {
+		cmd.Env = append(os.Environ(), "LC_ALL=C")
+	}
 	return cmd.CombinedOutput()
 }
 
@@ -79,7 +83,7 @@ func (e Elevator) Run(ctx context.Context, stdin io.Reader, name string, args ..
 		}
 		return nil
 	}
-	out, err := run("sudo", append([]string{"-n", name}, args...)...)
+	out, err := run("sudo", append([]string{"-n", "--", name}, args...)...)
 	if err == nil {
 		return nil
 	}
@@ -90,7 +94,7 @@ func (e Elevator) Run(ctx context.Context, stdin io.Reader, name string, args ..
 		return errs.New(errs.SetupRequired, "administrator privileges required to run %s", name).
 			WithHint("run `wpf setup` once in a terminal")
 	}
-	if out, err := run("sudo", append([]string{name}, args...)...); err != nil {
+	if out, err := run("sudo", append([]string{"--", name}, args...)...); err != nil {
 		return processErr(cmdline, out, err)
 	}
 	return nil

@@ -3,6 +3,7 @@ package site
 import (
 	"fmt"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -52,7 +53,10 @@ func (s *Site) SQLDir() string { return filepath.Join(s.Path, "app", "sql") }
 
 // Hostnames returns every hostname that routes to this site.
 func (s *Site) Hostnames() []string {
-	hosts := []string{s.Manifest.Domain, "www." + s.Manifest.Domain}
+	hosts := []string{s.Manifest.Domain}
+	if !strings.HasPrefix(s.Manifest.Domain, "www.") && len("www."+s.Manifest.Domain) <= 253 {
+		hosts = append(hosts, "www."+s.Manifest.Domain)
+	}
 	return append(hosts, s.Manifest.Aliases...)
 }
 

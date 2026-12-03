@@ -4,23 +4,21 @@
 package hosts
 
 import (
-	"runtime"
-
 	"bytes"
 	"context"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
-
-	"github.com/anandrajaram21/wp-fast/internal/tld"
 
 	"golang.org/x/sys/unix"
 
 	"github.com/anandrajaram21/wp-fast/internal/errs"
 	"github.com/anandrajaram21/wp-fast/internal/fsutil"
 	"github.com/anandrajaram21/wp-fast/internal/privileged"
+	"github.com/anandrajaram21/wp-fast/internal/tld"
 )
 
 // Block markers.
@@ -73,7 +71,10 @@ func locate(current []byte) (start, end int, ok bool, err error) {
 		}
 		return 0, 0, false, nil
 	}
-	e := lineIndex(current, End, start)
+	if prevEnd := lineIndex(current, End, 0); prevEnd >= 0 && prevEnd < start {
+		return 0, 0, false, fmt.Errorf("hosts file has a %q marker before %q", End, Begin)
+	}
+	e := lineIndex(current, End, start+len(Begin))
 	if e < 0 {
 		return 0, 0, false, fmt.Errorf("hosts file has a %q marker without %q", Begin, End)
 	}
@@ -83,6 +84,9 @@ func locate(current []byte) (start, end int, ok bool, err error) {
 	}
 	if end < len(current) && current[end] == '\n' {
 		end++
+	}
+	if lineIndex(current, Begin, start+len(Begin)) >= 0 || lineIndex(current, End, end) >= 0 {
+		return 0, 0, false, fmt.Errorf("hosts file has duplicate wpf managed block markers")
 	}
 	return start, end, true, nil
 }

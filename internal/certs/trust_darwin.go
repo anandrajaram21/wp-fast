@@ -3,16 +3,20 @@
 package certs
 
 import (
+	"context"
 	"crypto/sha1" //nolint:gosec // SHA-1 only names the keychain item, as `security -Z` requires.
 	"encoding/hex"
 	"os/exec"
 	"strings"
+	"time"
 )
 
 const systemKeychain = "/Library/Keychains/System.keychain"
 
 func systemRoots() []byte {
-	out, err := exec.Command("/usr/bin/security", "find-certificate", "-a", "-p",
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "/usr/bin/security", "find-certificate", "-a", "-p",
 		"/System/Library/Keychains/SystemRootCertificates.keychain").Output()
 	if err != nil {
 		return nil

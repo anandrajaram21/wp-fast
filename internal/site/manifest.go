@@ -3,16 +3,16 @@
 package site
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 
-	"github.com/anandrajaram21/wp-fast/internal/tld"
-
 	"github.com/anandrajaram21/wp-fast/internal/errs"
 	"github.com/anandrajaram21/wp-fast/internal/fsutil"
+	"github.com/anandrajaram21/wp-fast/internal/tld"
 )
 
 // ManifestFile is the name of the per-site manifest.
@@ -78,7 +78,6 @@ type Manifest struct {
 var (
 	nameRe    = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 	domainRe  = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}$`)
-	phpRe     = regexp.MustCompile(`^\d+\.\d+(\.\d+)?$`)
 	versionRe = regexp.MustCompile(`^\d+\.\d+(\.\d+)?$`)
 )
 
@@ -126,13 +125,17 @@ func (m *Manifest) Validate() error {
 			return errs.New(errs.InvalidInput, "invalid domain %q", d).WithHint("domains must end in %s", tld.List())
 		}
 	}
-	if m.PHP != SystemVersion && !phpRe.MatchString(m.PHP) {
+	if m.PHP != SystemVersion && !versionRe.MatchString(m.PHP) {
 		return errs.New(errs.InvalidInput, "invalid php version %q", m.PHP).WithHint("use e.g. 8.3, 8.4 or system")
+	}
+	if m.Database.Version == "" {
+		return errs.New(errs.InvalidInput, "database version is required").WithHint("use e.g. mysql:8.4 or mariadb:11.4")
 	}
 	if _, err := ParseDatabaseSpec(m.Database.String()); err != nil {
 		return err
 	}
-	if m.WebRoot == "" || filepath.IsAbs(m.WebRoot) || strings.HasPrefix(filepath.Clean(m.WebRoot), "..") {
+	cleanRoot := filepath.Clean(m.WebRoot)
+	if m.WebRoot == "" || filepath.IsAbs(m.WebRoot) || cleanRoot == ".." || strings.HasPrefix(cleanRoot, ".."+string(filepath.Separator)) {
 		return errs.New(errs.InvalidInput, "webroot must be a relative path inside the site directory, got %q", m.WebRoot)
 	}
 	switch m.Multisite {
@@ -147,7 +150,7 @@ func (m *Manifest) Validate() error {
 func ReadManifest(dir string) (*Manifest, error) {
 	m := &Manifest{}
 	if err := fsutil.ReadJSON(filepath.Join(dir, ManifestFile), m); err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			return nil, errs.New(errs.NotFound, "no %s in %s", ManifestFile, dir)
 		}
 		return nil, err

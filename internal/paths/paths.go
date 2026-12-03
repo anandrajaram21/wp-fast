@@ -92,11 +92,20 @@ func (p Paths) Blueprints() string { return p.join("blueprints") }
 // Locks holds lock files.
 func (p Paths) Locks() string { return p.join("locks") }
 
-// Ensure creates the base directory layout.
+// Ensure creates the base directory layout. Sensitive directories (CA keys,
+// runtime sockets/sessions, locks) are created with mode 0700.
 func (p Paths) Ensure() error {
-	for _, d := range []string{p.Home, p.CADir(), p.CertsDir(), p.Runtimes(), p.Downloads(), p.WordPressCache(), p.Templates(), p.Run(), p.Logs(), p.MailpitData(), p.Blueprints(), p.Locks()} {
+	for _, d := range []string{p.Home, p.Runtimes(), p.Downloads(), p.WordPressCache(), p.Templates(), p.Logs(), p.MailpitData(), p.Blueprints()} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			return fmt.Errorf("create %s: %w", d, err)
+		}
+	}
+	for _, d := range []string{p.CADir(), p.CertsDir(), p.Run(), p.Locks()} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			return fmt.Errorf("create %s: %w", d, err)
+		}
+		if err := os.Chmod(d, 0o700); err != nil {
+			return fmt.Errorf("chmod %s: %w", d, err)
 		}
 	}
 	return nil

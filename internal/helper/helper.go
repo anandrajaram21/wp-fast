@@ -10,15 +10,19 @@ package helper
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strings"
 	"syscall"
+	"time"
 
 	"github.com/anandrajaram21/wp-fast/internal/errs"
+	"github.com/anandrajaram21/wp-fast/internal/fsutil"
 	"github.com/anandrajaram21/wp-fast/internal/hosts"
 )
 
@@ -98,11 +102,22 @@ func readHostnames(r io.Reader) ([]string, error) {
 	return names, sc.Err()
 }
 
-// syncHosts atomically rewrites path, preserving its mode and ownership.
+// syncHosts atomically rewrites path under an exclusive lock, preserving its mode and ownership.
 func syncHosts(path string, names []string) (bool, error) {
-	info, err := os.Stat(path)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	lock, err := fsutil.AcquireLock(ctx, filepath.Join(filepath.Dir(path), ".wpf-hosts.lock"))
+	if err != nil {
+		return false, fmt.Errorf("lock hosts file: %w", err)
+	}
+	defer lock.Release()
+
+	info, err := os.Lstat(path)
 	if err != nil {
 		return false, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return false, fmt.Errorf("refusing to replace symlink %s", path)
 	}
 	current, err := os.ReadFile(path)
 	if err != nil {
@@ -141,15 +156,29 @@ func syncHosts(path string, names []string) (bool, error) {
 	if err := tmp.Close(); err != nil {
 		return false, err
 	}
-	return true, os.Rename(tmp.Name(), path)
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 var userRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.-]{0,63}$`)
 
+func isReservedSudoersKeyword(user string) bool {
+	switch strings.ToUpper(user) {
+	case "ALL", "DEFAULTS", "USER_ALIAS", "RUNAS_ALIAS", "HOST_ALIAS", "CMND_ALIAS":
+		return true
+	}
+	return false
+}
+
 // SudoersContent returns the sudoers drop-in allowing user to run only `wpf-helper hosts-sync`.
 func SudoersContent(user string) (string, error) {
-	if !userRe.MatchString(user) {
+	if !userRe.MatchString(user) || isReservedSudoersKeyword(user) {
 		return "", errs.New(errs.InvalidInput, "refusing to write sudoers rule for unusual user name %q", user)
+	}
+	if !filepath.IsAbs(InstallPath) || filepath.Clean(InstallPath) != InstallPath || strings.ContainsAny(InstallPath, " \t\r\n,:=*?[") {
+		return "", errs.New(errs.InvalidInput, "refusing to write sudoers rule for unsafe helper path %q", InstallPath)
 	}
 	return fmt.Sprintf("# Installed by `wpf setup`. Lets %s update wpf's block in /etc/hosts.\n%s ALL=(root) NOPASSWD: %s %s\n",
 		user, user, InstallPath, cmdHostsSync), nil
@@ -177,21 +206,26 @@ func InstallSteps(self, user string) ([]Step, error) {
 		return nil, err
 	}
 	g := rootGroup()
-	return []Step{
+	steps := []Step{
 		{Args: []string{"install", "-d", "-m", "0755", "-o", "root", "-g", g, filepath.Dir(InstallPath)}},
 		{Args: []string{"install", "-m", "0755", "-o", "root", "-g", g, self, InstallPath}},
-		{Args: []string{"install", "-d", "-m", "0755", filepath.Dir(SudoersPath)}},
-		{Args: []string{"tee", sudoersStaging}, Stdin: content},
-		{Args: []string{"chown", "root:" + g, sudoersStaging}},
-		{Args: []string{"chmod", "0440", sudoersStaging}},
-		{Args: []string{"visudo", "-cf", sudoersStaging}},
-		{Args: []string{"mv", "-f", sudoersStaging, SudoersPath}},
-	}, nil
+	}
+	if _, err := os.Stat(filepath.Dir(SudoersPath)); os.IsNotExist(err) {
+		steps = append(steps, Step{Args: []string{"install", "-d", "-m", "0750", "-o", "root", "-g", g, filepath.Dir(SudoersPath)}})
+	}
+	steps = append(steps,
+		Step{Args: []string{"tee", sudoersStaging}, Stdin: content},
+		Step{Args: []string{"chown", "root:" + g, sudoersStaging}},
+		Step{Args: []string{"chmod", "0440", sudoersStaging}},
+		Step{Args: []string{"visudo", "-cf", sudoersStaging}},
+		Step{Args: []string{"mv", "-f", sudoersStaging, SudoersPath}},
+	)
+	return steps, nil
 }
 
 // UninstallCommands returns the root commands that remove the helper and sudoers drop-in.
 func UninstallCommands() [][]string {
-	return [][]string{{"rm", "-f", SudoersPath, InstallPath}}
+	return [][]string{{"rm", "-f", SudoersPath, sudoersStaging, InstallPath}}
 }
 
 // Installed reports whether the helper is installed root-owned, in a directory chain that only
@@ -200,13 +234,15 @@ func Installed() bool {
 	if !rootOnly(InstallPath) {
 		return false
 	}
-	for dir := filepath.Dir(InstallPath); ; dir = filepath.Dir(dir) {
+	for dir := filepath.Dir(InstallPath); ; {
 		if !rootOnly(dir) {
 			return false
 		}
-		if dir == "/" {
+		parent := filepath.Dir(dir)
+		if parent == dir {
 			break
 		}
+		dir = parent
 	}
 	_, err := os.Stat(SudoersPath)
 	return err == nil
@@ -225,13 +261,20 @@ func rootOnly(path string) bool {
 // SecureParents reports an error if any directory above InstallPath could be modified by a
 // non-root user, which would let them replace the helper and gain passwordless root.
 func SecureParents() error {
-	for dir := filepath.Dir(filepath.Dir(InstallPath)); ; dir = filepath.Dir(dir) {
+	parent := filepath.Dir(InstallPath)
+	if _, err := os.Lstat(parent); err == nil && !rootOnly(parent) {
+		return errs.New(errs.Unsupported, "%s is writable by non-root users; refusing to install a privileged helper below it", parent).
+			WithHint("fix its ownership (sudo chown root %s && sudo chmod go-w %s) and re-run `wpf setup`", parent, parent)
+	}
+	for dir := filepath.Dir(parent); ; {
 		if !rootOnly(dir) {
 			return errs.New(errs.Unsupported, "%s is writable by non-root users; refusing to install a privileged helper below it", dir).
 				WithHint("fix its ownership (sudo chown root %s && sudo chmod go-w %s) and re-run `wpf setup`", dir, dir)
 		}
-		if dir == "/" {
+		next := filepath.Dir(dir)
+		if next == dir {
 			return nil
 		}
+		dir = next
 	}
 }

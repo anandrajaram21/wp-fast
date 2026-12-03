@@ -170,7 +170,7 @@ func TestManagerSyncViaHelper(t *testing.T) {
 	if err != nil || !changed {
 		t.Fatalf("changed=%v err=%v", changed, err)
 	}
-	if r.name != "sudo" || strings.Join(r.args, " ") != "-n "+helper+" hosts-sync" {
+	if r.name != "sudo" || strings.Join(r.args, " ") != "-n -- "+helper+" hosts-sync" {
 		t.Fatalf("ran %s %v", r.name, r.args)
 	}
 	if r.stdin != "a.local\nb.local\n" {

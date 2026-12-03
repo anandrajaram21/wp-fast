@@ -18,7 +18,7 @@ func AcquireLock(ctx context.Context, path string) (*Lock, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("open lock %s: %w", path, err)
 	}
@@ -27,7 +27,10 @@ func AcquireLock(ctx context.Context, path string) (*Lock, error) {
 		if err == nil {
 			return &Lock{f: f}, nil
 		}
-		if err != unix.EWOULDBLOCK {
+		if err == unix.EINTR {
+			continue
+		}
+		if err != unix.EWOULDBLOCK && err != unix.EAGAIN {
 			f.Close()
 			return nil, fmt.Errorf("lock %s: %w", path, err)
 		}

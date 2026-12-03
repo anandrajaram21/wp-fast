@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"sort"
@@ -37,7 +38,7 @@ func (r *Registry) List() ([]Entry, error) {
 
 func (r *Registry) read() (*registryFile, error) {
 	f := &registryFile{Version: 1}
-	if err := fsutil.ReadJSON(r.path, f); err != nil && !os.IsNotExist(err) {
+	if err := fsutil.ReadJSON(r.path, f); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
 	sort.Slice(f.Sites, func(i, j int) bool { return f.Sites[i].Name < f.Sites[j].Name })
@@ -69,6 +70,7 @@ func (r *Registry) Update(ctx context.Context, fn func(entries []Entry) ([]Entry
 func (r *Registry) Add(ctx context.Context, e Entry, firstPort int) (Entry, error) {
 	err := r.Update(ctx, func(entries []Entry) ([]Entry, error) {
 		used := map[int]bool{}
+		usedIDs := map[string]bool{}
 		for _, x := range entries {
 			switch {
 			case x.Name == e.Name:
@@ -79,14 +81,33 @@ func (r *Registry) Add(ctx context.Context, e Entry, firstPort int) (Entry, erro
 				return nil, errs.New(errs.Conflict, "%s is already registered as site %q", e.Path, x.Name)
 			}
 			used[x.DBPort] = true
+			usedIDs[x.ID] = true
 		}
 		if e.ID == "" {
-			e.ID = newID()
+			for range 16 {
+				id, err := newID()
+				if err != nil {
+					return nil, errs.Wrap(err, errs.Internal, "generate site id")
+				}
+				if !usedIDs[id] {
+					e.ID = id
+					break
+				}
+			}
+			if e.ID == "" {
+				return nil, errs.New(errs.Internal, "could not allocate a unique site id")
+			}
+		} else if usedIDs[e.ID] {
+			return nil, errs.New(errs.Conflict, "site id %q already exists", e.ID)
 		}
 		if e.DBPort == 0 {
 			p := firstPort
-			for used[p] {
+			for used[p] && p <= 65535 {
 				p++
+			}
+			if p > 65535 {
+				return nil, errs.New(errs.PortInUse, "no free database port available above %d", firstPort).
+					WithHint("delete unused sites or lower first_db_port with `wpf config set first_db_port 10000`")
 			}
 			e.DBPort = p
 		}
@@ -111,14 +132,20 @@ func (r *Registry) Remove(ctx context.Context, id string) error {
 // Put replaces the entry with the same id.
 func (r *Registry) Put(ctx context.Context, e Entry) error {
 	return r.Update(ctx, func(entries []Entry) ([]Entry, error) {
+		idx := -1
 		for i, x := range entries {
-			if x.ID != e.ID && (x.Name == e.Name || x.Domain == e.Domain) {
-				return nil, errs.New(errs.Conflict, "name or domain already used by site %q", x.Name)
-			}
 			if x.ID == e.ID {
-				entries[i] = e
+				idx = i
+				continue
+			}
+			if x.Name == e.Name || x.Domain == e.Domain || x.Path == e.Path {
+				return nil, errs.New(errs.Conflict, "name, domain, or path already used by site %q", x.Name)
 			}
 		}
+		if idx < 0 {
+			return nil, errs.New(errs.NotFound, "site %q not found in registry", e.Name).WithHint("run `wpf list` to see registered sites")
+		}
+		entries[idx] = e
 		return entries, nil
 	})
 }
@@ -171,16 +198,16 @@ func looksLikePath(q string) bool {
 func containing(entries []Entry, dir string) (Entry, bool) {
 	dir = canonical(dir)
 	var best Entry
-	found := false
+	bestLen := -1
 	for _, e := range entries {
 		p := canonical(e.Path)
 		if dir == p || strings.HasPrefix(dir, p+string(filepath.Separator)) {
-			if !found || len(p) > len(best.Path) {
-				best, found = e, true
+			if len(p) > bestLen {
+				best, bestLen = e, len(p)
 			}
 		}
 	}
-	return best, found
+	return best, bestLen >= 0
 }
 
 func canonical(p string) string {
@@ -190,8 +217,10 @@ func canonical(p string) string {
 	return filepath.Clean(p)
 }
 
-func newID() string {
+func newID() (string, error) {
 	b := make([]byte, 4)
-	_, _ = rand.Read(b)
-	return hex.EncodeToString(b)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
 }

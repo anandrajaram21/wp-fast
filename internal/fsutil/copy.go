@@ -34,14 +34,18 @@ func CopyTreeInto(src, dst string) error {
 	}
 	for _, e := range entries {
 		s, d := filepath.Join(src, e.Name()), filepath.Join(dst, e.Name())
-		if _, err := os.Lstat(d); err == nil {
-			if e.IsDir() {
+		if info, err := os.Lstat(d); err == nil {
+			if e.IsDir() && info.IsDir() {
 				if err := CopyTreeInto(s, d); err != nil {
 					return err
 				}
 				continue
 			}
-			if err := os.Remove(d); err != nil {
+			if info.IsDir() {
+				if err := os.RemoveAll(d); err != nil {
+					return err
+				}
+			} else if err := os.Remove(d); err != nil {
 				return err
 			}
 		}

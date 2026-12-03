@@ -2,13 +2,13 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
 
-	"github.com/anandrajaram21/wp-fast/internal/tld"
-
 	"github.com/anandrajaram21/wp-fast/internal/fsutil"
+	"github.com/anandrajaram21/wp-fast/internal/tld"
 )
 
 // Config is the global configuration. Zero values are replaced by defaults on load.
@@ -67,10 +67,25 @@ func (c Config) Validate() error {
 	if !tldRe.MatchString(c.TLD) || !tld.IsAllowed(c.TLD) {
 		return fmt.Errorf("invalid tld %q (allowed: %s)", c.TLD, tld.List())
 	}
-	for name, p := range map[string]int{"http_port": c.HTTPPort, "https_port": c.HTTPSPort, "mail_smtp_port": c.MailSMTPPort, "mail_http_port": c.MailHTTPPort, "first_db_port": c.FirstDBPort} {
-		if p <= 0 || p > 65535 {
-			return fmt.Errorf("invalid %s %d", name, p)
+	ports := []struct {
+		name string
+		port int
+	}{
+		{"http_port", c.HTTPPort},
+		{"https_port", c.HTTPSPort},
+		{"mail_smtp_port", c.MailSMTPPort},
+		{"mail_http_port", c.MailHTTPPort},
+		{"first_db_port", c.FirstDBPort},
+	}
+	seen := make(map[int]string, len(ports))
+	for _, p := range ports {
+		if p.port <= 0 || p.port > 65535 {
+			return fmt.Errorf("invalid %s %d", p.name, p.port)
 		}
+		if prev, dup := seen[p.port]; dup {
+			return fmt.Errorf("%s and %s cannot both use port %d", prev, p.name, p.port)
+		}
+		seen[p.port] = p.name
 	}
 	return nil
 }
@@ -78,15 +93,20 @@ func (c Config) Validate() error {
 // Load reads the config file, applying defaults for unset fields. A missing file yields defaults.
 func Load(path string) (Config, error) {
 	c := Config{}
-	if err := fsutil.ReadJSON(path, &c); err != nil && !os.IsNotExist(err) {
+	if err := fsutil.ReadJSON(path, &c); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return Config{}, err
 	}
 	c.applyDefaults()
 	return c, c.Validate()
 }
 
-// Save writes the config file.
-func Save(path string, c Config) error { return fsutil.WriteJSON(path, c, 0o644) }
+// Save validates and writes the config file with mode 0600 (it holds AdminPassword).
+func Save(path string, c Config) error {
+	if err := c.Validate(); err != nil {
+		return err
+	}
+	return fsutil.WriteJSON(path, c, 0o600)
+}
 
 func (c *Config) applyDefaults() {
 	d := Defaults()
