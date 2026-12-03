@@ -311,9 +311,14 @@ func (s *Supervisor) onExit(p *proc, cmd *exec.Cmd, err error) {
 	close(stopWatch)
 	if rerr != nil {
 		s.logf("restart %s: not ready: %v", p.spec.Name, rerr)
+		// stopProc always marks the record stopping, so decide stopped-vs-failed from
+		// whether a stop had been requested before it.
+		p.mu.Lock()
+		wasStopping := p.stopping
+		p.mu.Unlock()
 		_ = s.stopProc(context.Background(), p)
 		p.mu.Lock()
-		if p.stopping {
+		if wasStopping {
 			p.state = StateStopped
 		} else {
 			p.state = StateFailed
@@ -550,14 +555,22 @@ func matchesLiveProcess(pid int, exeBases []string) bool {
 	if err != nil {
 		return false
 	}
-	fields := strings.Fields(strings.TrimSpace(string(out)))
-	if len(fields) < 2 {
+	stat, comm, ok := parsePSStatComm(string(out))
+	if !ok {
 		return false
 	}
-	if strings.Contains(fields[0], "Z") {
+	if strings.Contains(stat, "Z") {
 		return false // zombie already exited; cannot be killed further
 	}
-	return contains(exeBases, filepath.Base(fields[1]))
+	return contains(exeBases, filepath.Base(comm))
+}
+
+// parsePSStatComm splits `ps -o stat=,comm=` output. comm is everything after the state
+// column: on macOS it is the full executable path, which may contain spaces.
+func parsePSStatComm(out string) (stat, comm string, ok bool) {
+	stat, comm, ok = strings.Cut(strings.TrimSpace(out), " ")
+	comm = strings.TrimSpace(comm)
+	return stat, comm, ok && stat != "" && comm != ""
 }
 
 func contains(list []string, s string) bool {

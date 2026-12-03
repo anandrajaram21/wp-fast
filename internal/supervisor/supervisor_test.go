@@ -154,3 +154,55 @@ func TestConcurrentStartLaunchesOnce(t *testing.T) {
 		t.Fatalf("launched %d processes, want 1", n)
 	}
 }
+
+// A crash whose restart never becomes ready must be reported as failed, not stopped.
+func TestFailedRestartReportsFailed(t *testing.T) {
+	dir := t.TempDir()
+	allow := filepath.Join(dir, "allow")
+	if err := os.WriteFile(allow, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := New(nil)
+	if err := s.Start(context.Background(), Spec{
+		Name:    "t/flaky",
+		Path:    "/bin/sh",
+		Args:    []string{"-c", "sleep 0.3; exit 1"},
+		LogPath: filepath.Join(dir, "log"),
+		Ready: func(context.Context) error {
+			_, err := os.Stat(allow)
+			return err
+		},
+		ReadyTimeout: time.Second,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Stop(context.Background(), "t/flaky") }()
+	_ = os.Remove(allow) // the restarted process will never become ready
+
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		switch st, _ := s.Status("t/flaky"); st {
+		case StateFailed:
+			return
+		case StateStopped:
+			t.Fatal("failed restart reported as stopped")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatal("restart never settled into failed")
+}
+
+func TestParsePSStatComm(t *testing.T) {
+	for _, c := range []struct{ in, stat, comm string }{
+		{"Ss   /Users/a b/.wpf/runtimes/php/sbin/php-fpm\n", "Ss", "/Users/a b/.wpf/runtimes/php/sbin/php-fpm"},
+		{"S mysqld", "S", "mysqld"},
+	} {
+		stat, comm, ok := parsePSStatComm(c.in)
+		if !ok || stat != c.stat || comm != c.comm || filepath.Base(comm) == "b" {
+			t.Errorf("parsePSStatComm(%q) = %q, %q, %v", c.in, stat, comm, ok)
+		}
+	}
+	if _, _, ok := parsePSStatComm("Z"); ok {
+		t.Error("missing comm must not parse")
+	}
+}
